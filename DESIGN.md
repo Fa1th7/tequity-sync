@@ -1,6 +1,6 @@
 # Design: two-way sync of customer and contact records
 
-Status: in progress. Sections 1 and 4 to 9 are closed. The rest is filled chunk by chunk.
+Status: in progress. Sections 1 and 4 to 10 are closed. The rest is filled chunk by chunk.
 Background and requirement IDs (G, FR, NFR, HC, OQ, D) are in `docs/PRD-system.md`.
 
 ---
@@ -21,7 +21,7 @@ Each assumption has the question behind it and one sentence on what changes if t
 **A1. Peak portal edits: 20 per second.**
 *Question:* how many edits per second happen in the portal at peak?
 *Why 20:* it is deliberately pessimistic. 200 portal users saving once a minute would be about 3 per second. For the outage we also assume the peak holds for all 6 hours, which is 432,000 edits, close to 9% of all records.
-*If the other way:* at 50 per second the backlog is 1,080,000 and the drain takes 600 minutes instead of 120; at 80 or more it never drains, and we would need to merge pending edits per record or use batch calls.
+*If the other way:* at 50 per second the backlog is 1,080,000 and the drain takes 600 minutes instead of 121; at 80 or more it never drains, and we would need to merge pending edits per record or use batch calls.
 
 **A2. Quiet hour: 1 edit per second.**
 *Question:* how many edits in a quiet hour?
@@ -49,11 +49,11 @@ Portal edits made during the outage are not at risk: we record who, when and wha
 **A6. We can ask Salesforce which records changed since a given time.** *(API not given in the brief; marked as an assumption.)*
 *Question:* can we ask Salesforce for records that changed during the 6 hours, or are those changes gone unless we already have them?
 *What we assume it returns:* current values, the last person who changed the record, and the last-modified time.
-*If the other way:* Salesforce edits from the outage window stay invisible until the record is next edited. The only fallback would be a full comparison of all 5 million records, which at one record per request is about 14 hours of the full cap.
+*If the other way:* Salesforce edits from the outage window stay invisible until the record is next edited. The only fallback would be a full comparison of all 5 million records, which at one record per request is about 17 hours at our send rate (section 10.7).
 
 **A7. That query returns many records per request (assume 200).**
 *Question:* is the cap one record per request, or can one request return or change many?
-*If the other way:* recovery reads become 432,000 single calls on top of 432,000 backlog writes. Drain goes from 120 minutes to 240.
+*If the other way:* recovery reads become one call per record and have to finish before the drain starts. Catch-up goes from 121 minutes to about 260 (section 10.7).
 
 **A8. We do not assume Salesforce can give us each individual edit from the outage window.**
 *Question:* can Salesforce replay missed events, or return per-field change history?
@@ -69,16 +69,14 @@ Portal edits made during the outage are not at risk: we record who, when and wha
 
 ### 1.5 Outage arithmetic with these assumptions
 
-```
-backlog         = 20 edits/s x 21,600 s            = 432,000 calls
-net drain rate  = 80 sent/s - 20 new edits/s       = 60 calls/s
-drain time      = 432,000 / 60 = 7,200 s / 60      = 120 minutes
+Worked in full in section 10.7. In short:
 
-recovery reads  = 432,000 records / 200 per request = 2,160 requests
-                  at 20 requests/s                  = 108 seconds
 ```
-
-The 432,000 records in the recovery read is an upper bound: it assumes every Salesforce edit in the window touched a different record.
+backlog        = 20 edits/s x 21,600 s              = 432,000 calls
+recovery read  = 2,520 requests / 80 per s          = 32 s
+drain          = 432,640 calls / (80 - 20) per s    = 7,211 s
+total          = 7,243 s / 60                       = 121 minutes
+```
 
 ### 1.6 Questions still open
 
@@ -584,10 +582,125 @@ We would recognise our own change by its contents: the author is our integration
 It is weaker in two ways: it breaks if anyone else uses the integration account, and two similar edits close together can be mismatched. We would tell the client that author and history accuracy depend on A16.
 
 ## 10. The 6-hour outage
-*To do. Numbers in 1.5, priority in 1.4.*
+
+### 10.1 Two problems, not one
+
+| Direction | What goes wrong | What solves it |
+|---|---|---|
+| Outbound | Portal edits cannot be delivered and pile up | The durable queue (6.2) and the limiter (6.4) |
+| Inbound | Webhooks for Salesforce edits made in the window may never arrive | The recovery read (10.4) |
+
+### 10.2 What is on disk
+
+Everything needed to recover is in Postgres. Nothing depends on memory.
+
+| On disk | Why it matters after the outage |
+|---|---|
+| `outbound_queue` | Every portal edit not yet delivered, in order per record |
+| `changes` | Who, what and when for every portal edit made during the outage, already complete |
+| `field_values` | What we currently hold, to compare against Salesforce |
+| `inbound_events` | Which webhooks we already took, so late ones are not applied twice |
+| `checked_until` | One stored time: the point up to which we know we have seen every Salesforce change |
+
+Size at the assumed peak: 432,000 queue rows at about half a kilobyte each is roughly 216 MB.
+
+**If our own process restarts during the outage,** nothing is lost. The worker starts, sets entries left in `sending` back to `pending` (6.3), finds Salesforce still unreachable, and returns to test calls.
+
+### 10.3 While Salesforce is down
+
+- Portal users keep working. Saves succeed and queue. The portal shows these edits as waiting for Salesforce.
+- The worker is in down mode (6.5): one test call every 10 seconds, no other sending.
+- The webhook endpoint stays up and takes whatever does arrive.
+
+### 10.4 When Salesforce comes back
+
+A test call succeeds, at most 10 seconds after Salesforce returns. Then, in this order:
+
+1. **Recovery read.** Ask Salesforce for every record changed since `checked_until` minus one hour (A6, A7). The extra hour is overlap; applying a value we already hold does nothing.
+2. **Apply what the read returns** (10.5).
+3. **Drain the queue**, oldest first, at the limiter's rate. New portal edits join the same queue.
+4. **Set `checked_until`** to the time the read started.
+5. **Backfill Salesforce-side history**, only if Salesforce can supply it (A8), on spare capacity.
+
+The read comes before the drain for correctness: we must know Salesforce's newer values before sending portal edits that have been waiting for hours (7.4).
+
+### 10.5 Applying a recovered record
+
+The read gives, per record: current values, the last person to change it, and when it last changed. That time is for the **record**, not for each field.
+
+For each field, compare what Salesforce holds with what we hold.
+
+**No portal edit is waiting on that field:**
+
+| Salesforce's value | What we do |
+|---|---|
+| Same as ours | Nothing |
+| Different | Salesforce changed it. Apply it, with one `changes` row marked `recovery` carrying the last modifier and the record's last-changed time. |
+
+**A portal edit is waiting on that field.** We compare against the *last agreed value*: the most recent value of that field that came from Salesforce or that Salesforce confirmed from us.
+
+| Salesforce now holds | Meaning | What we do |
+|---|---|---|
+| The last agreed value | Salesforce did not touch this field | Send our edit |
+| The same value as our edit | Both sides made the same change | Mark our edit done; send nothing |
+| Something else, and the record last changed **before** our save | Salesforce changed it earlier than we did | Our edit wins. Send it. Salesforce's value goes into history as `recovery`, `superseded`. |
+| Something else, and the record last changed **after** our save | We cannot tell which edit was later | **Salesforce wins.** Apply its value as `recovery`. Our edit is `superseded` and is not sent. |
+
+A record the read returns that we have never seen was created in Salesforce during the window; we create it, marked `recovery`.
+
+**Limit, stated plainly:** in the last row the record's time may come from a change to a *different* field, so Salesforce can win a field it actually changed earlier than we did. We accept this because we cannot know better without per-field times, it follows the standing rule that Salesforce wins when we cannot tell, and the portal edit remains in history with its author.
+
+**History for the window** is one `recovery` entry per changed field (A8). If the real webhooks arrive late after all, they take the normal path and carry the true author and time.
+
+### 10.6 The same read, every hour
+
+Webhooks can go missing without any outage. So the recovery read also runs once an hour, covering everything since the previous run minus one hour of overlap: a two-hour window.
+
+```
+records in window (at most) = 20 edits/s x 7,200 s   = 144,000
+requests                    = 144,000 / 200 per read = 720 per run
+share of hourly capacity    = 720 / (80 x 3,600)     = 0.25%
+```
+
+It usually finds nothing. When it does find something, that is a webhook we lost, and a number worth watching (section 11).
+
+### 10.7 How long catch-up takes
+
+Thirty seconds applies while both systems are up. After an outage the target is to drain as fast as the limiter allows.
+
+```
+outage length              = 6 h x 3,600 s                      = 21,600 s
+backlog                    = 20 portal edits/s x 21,600 s       = 432,000 calls
+
+recovery read window       = 21,600 s + 3,600 s overlap         = 25,200 s
+records to read (at most)  = 20 Salesforce edits/s x 25,200 s   = 504,000
+read requests              = 504,000 / 200 per request          = 2,520
+time for the read          = 2,520 / 80 per s                   = 32 s (rounded up)
+
+edits arriving meanwhile   = 20/s x 32 s                        = 640
+calls to drain             = 432,000 + 640                      = 432,640
+net drain rate             = 80 sent/s - 20 arriving/s          = 60 calls/s
+drain time                 = 432,640 / 60                       = 7,211 s (rounded up)
+
+total catch-up             = 32 s + 7,211 s = 7,243 s / 60      = 121 minutes (rounded up)
+```
+
+Both counts are worst cases: every edit in the window is assumed to touch a different record, and no two waiting edits are merged into one call (6.3). Real catch-up is shorter.
+
+The 30-second target applies again once the queue is empty, about 121 minutes after Salesforce returns.
+
+**If the assumptions move:**
+
+| Change | Catch-up |
+|---|---|
+| As assumed | 121 minutes |
+| Peak portal edits 50/s (A1) | 1,080,000 / (80 - 50) = 36,000 s = 600 minutes |
+| Peak portal edits 80/s or more (A1) | Never drains at this send rate |
+| Reads return one record per request (A7) | Reads: 504,000 / 80 = 6,300 s. Drain: (432,000 + 126,000) / 60 = 9,300 s. Total 15,600 s = 260 minutes |
+| No "changed since" query at all (A6) | A full comparison of 5,000,000 records, one per request, is 5,000,000 / 80 = 62,500 s, about 17 hours |
 
 ## 11. Three numbers to watch
-*To do. Candidates so far: sync delay per edit (7.5); difference between the two clocks (7.6); age of the oldest entry in the queue (6.3); rejections by reason (6.6).*
+*To do. Candidates so far: sync delay per edit (7.5); difference between the two clocks (7.6); age of the oldest entry in the queue (6.3); rejections by reason (6.6); changes found by the hourly read that no webhook delivered (10.6).*
 
 ## 12. What we are leaving out
 *To do. Collected so far:*
