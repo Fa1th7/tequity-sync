@@ -1,6 +1,6 @@
 # Design: two-way sync of customer and contact records
 
-Status: in progress. Sections 1 and 4 are closed. The rest is filled chunk by chunk.
+Status: in progress. Sections 1, 4 and 7 are closed. The rest is filled chunk by chunk.
 Background and requirement IDs (G, FR, NFR, HC, OQ, D) are in `docs/PRD-system.md`.
 
 ---
@@ -100,6 +100,13 @@ Assigned to the section that must close them. Full wording in `docs/PRD-system.m
 | OQ-17 Same customer created independently on both sides | 12 |
 | OQ-20 How long history is kept | 4 |
 
+### 1.7 Assumptions added in later sections
+
+| # | Assumption | Where |
+|---|---|---|
+| A9 | A list of Salesforce users is available to match people by email | 4.9 |
+| A10 | The record API response does not include the time Salesforce applied the change | 7.5 |
+
 ---
 
 ## 2. Systems, who calls whom, boundary, interfaces
@@ -158,6 +165,7 @@ One row per field edit, from either side. Rows are never updated except to recor
 | `received_at` | Time we stored it, from our database clock |
 | `salesforce_event_id` | The webhook's `eventId`, when the edit came from one |
 | `outcome` | `applied` if it became the current value; `superseded` if a newer edit to that field was already in place |
+| `confirmed_at`, `salesforce_applied_at` | Portal edits only. When Salesforce accepted the call, on our clock and on Salesforce's. See 7.5. |
 
 An edit that loses a conflict or arrives late is still written here, with outcome `superseded`. That is what makes "one current value and a kept history" true at the same time: losing is recorded, not dropped.
 
@@ -242,10 +250,90 @@ One consequence to remember: we call Salesforce through a single integration acc
 *To do. Agreed so far: every portal edit goes through a durable queue, written in the same transaction as the edit, never called directly. The limiter sits on the worker that drains the queue. Each portal edit gets a change id we generate.*
 
 ## 7. Rule when both sides change the same record
-*To do (chunk 2).*
+
+### 7.1 The field that decides which edit is current
+
+Every edit carries one deciding time, stored as `occurred_at`.
+
+| Edit comes from | Deciding time | Actor |
+|---|---|---|
+| Webhook | `occurredAt` in the webhook (Salesforce's clock) | `changedBy` in the webhook |
+| Portal save | The time our database assigns when the save is committed (our clock) | The logged-in session |
+
+On a portal save we do **not** use a time sent by the browser, because user devices have unreliable clocks, and we do **not** trust `editedBy` in the request body, because it can be faked. Both come from the server. (Closes OQ-5.)
+
+A portal save carries only the fields the user changed, as in the brief's sample. A form that was opened before someone else's edit therefore cannot overwrite fields its user did not touch.
+
+### 7.2 The rule
+
+Edits are compared **per field**. Two edits to different fields of the same record are never compared; both are applied.
+
+When an edit to a field arrives, compare its `occurred_at` with the `occurred_at` of that field's current value:
+
+| Incoming edit is | What happens | Outcome in `changes` |
+|---|---|---|
+| Later | It becomes the current value | `applied` |
+| Earlier | Current value stays | `superseded` |
+| Exactly equal, one from each side | **Salesforce wins** | The Salesforce edit is `applied`, the portal edit `superseded` |
+| Exactly equal, both from Salesforce | The one with the greater `eventId` wins | One `applied`, one `superseded` |
+
+Two portal saves cannot tie: our database gives each save its place in a single order.
+
+Every edit is written to `changes` whatever the outcome. Nothing is dropped.
+
+**Property this gives us:** the final value depends only on the set of edits, not on the order they reach us. The same webhooks delivered in any order, or delivered twice, end at the same value. Sections 8 and 10 rely on this.
+
+### 7.3 Concurrent edits on the same side
+
+- **Two portal users, same field (closes OQ-4).** Both saves are accepted; neither user gets an error. The later save is current. The other user sees the newer value the next time the record loads, and history shows both edits with their authors. To Salesforce we send the edits in order; if the earlier one has not been sent yet when the later one is saved, we send only the later value. Salesforce ends at the same value and our history still holds both.
+- **Two Salesforce users, same field.** Two webhooks; the rule in 7.2 orders them by `occurredAt`.
+
+### 7.4 We only send Salesforce a value that is still current
+
+Before a queued portal edit is sent, we check that it is still the current value of its field. If a later edit from Salesforce has replaced it while it waited, it is not sent; its `changes` row is already marked `superseded`.
+
+Example, with Salesforce unreachable from 10:30 to 16:30:
+
+| Time | Event |
+|---|---|
+| 10:00 | Finance sets city to Noida in the portal. Queued; Salesforce is about to go down and the call does not get through. |
+| 12:00 | Sales sets city to Gurugram in Salesforce. We do not hear about it. |
+| 16:30 | Salesforce is back. We first learn of the 12:00 edit (section 10), which is later than 10:00, so Gurugram becomes current and the 10:00 edit is `superseded`. It is never sent. |
+
+### 7.5 Two more times we keep, and what they are not for
+
+For every portal edit we also record, on its `changes` row:
+
+| Column | Whose clock | Filled when |
+|---|---|---|
+| `confirmed_at` | Ours | Salesforce answers that it accepted the call |
+| `salesforce_applied_at` | Salesforce's | From the API response if it carries a time; otherwise from the `occurredAt` of the webhook Salesforce sends back for our update |
+
+Both are empty while the edit is still waiting to be sent.
+
+*Assumption (A10):* the record API response does not include the time Salesforce applied the change. *If the other way:* we fill `salesforce_applied_at` straight from the response and do not wait for the returning webhook.
+
+**These times never decide which edit is current.** In the example above, the 10:00 edit would have been applied in Salesforce at 16:30. Ordering by that time would make it beat the 12:00 edit, which is really the later one.
+
+What they are for:
+- `confirmed_at` minus `occurred_at` is the sync delay of that edit: the measurement behind the 30-second target.
+- `salesforce_applied_at` against `confirmed_at` is one reading of how far the two clocks differ (7.6).
+- A webhook whose time matches an update we just made is a signal for the loop rule (section 9).
+
+### 7.6 The weak spot: two clocks
+
+A cross-side comparison puts Salesforce's clock against ours. If they differ by *d* seconds, two edits to the **same field**, one on each side, made within *d* seconds of each other, can resolve in the wrong order.
+
+What limits the damage:
+- It needs the same field, both sides, within *d* seconds. Different fields are never affected.
+- Both edits are in history with their authors and times, so the result can be explained and corrected by hand.
+- Same-side ordering does not have this problem.
+- We measure *d* continuously from 7.5 and watch it (section 11).
+
+*Question for the client (OQ-9):* does Salesforce give a per-record version or sequence number? *If yes:* we would order Salesforce-side edits by it rather than by time, which removes ties and millisecond collisions on that side. Cross-side comparison would still use time.
 
 ## 8. Rule for a duplicate and for an older webhook after a newer one
-*To do.*
+*To do (chunk 3). The comparison in 7.2 already decides an older webhook after a newer one: it is written to history as `superseded` and the value does not change.*
 
 ## 9. Rule that stops a loop
 *To do.*
@@ -254,7 +342,7 @@ One consequence to remember: we call Salesforce through a single integration acc
 *To do. Numbers in 1.5, priority in 1.4.*
 
 ## 11. Three numbers to watch
-*To do.*
+*To do. Candidates so far: sync delay per edit (7.5); difference between the two clocks (7.6).*
 
 ## 12. What we are leaving out
 *To do. Collected so far:*
