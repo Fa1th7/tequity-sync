@@ -1,6 +1,6 @@
 # Design: two-way sync of customer and contact records
 
-Status: in progress. Sections 1 and 4 to 8 are closed. The rest is filled chunk by chunk.
+Status: in progress. Sections 1 and 4 to 9 are closed. The rest is filled chunk by chunk.
 Background and requirement IDs (G, FR, NFR, HC, OQ, D) are in `docs/PRD-system.md`.
 
 ---
@@ -111,6 +111,7 @@ Assigned to the section that must close them. Full wording in `docs/PRD-system.m
 | A13 | A re-sent event keeps its `eventId` | 8.1 |
 | A14 | Salesforce accepts our record id on a create and recognises a repeat | 6.7 |
 | A15 | A "slow down" answer says how long to wait | 6.5 |
+| A16 | Salesforce accepts an `originId` on a call and returns it in the webhook | 9.2 |
 
 ---
 
@@ -525,8 +526,62 @@ Two details that follow from comparing per field:
 
 A duplicate of an older event is caught by 8.1 before 8.2 is reached. No special case is needed.
 
-## 9. Rule that stops a loop
-*To do.*
+## 9. The rule that stops a loop
+
+### 9.1 Why an endless loop cannot happen
+
+Only a portal save puts an entry in `outbound_queue`. Applying a webhook never does (5.5). So:
+
+```
+one portal edit -> one accepted call to Salesforce -> one webhook back -> zero calls
+```
+
+The chain ends there by construction. Nothing we receive from Salesforce is ever sent to Salesforce.
+
+That is not enough by itself, though. The webhook that comes back for our own update would still do damage if we treated it as an ordinary Salesforce edit:
+
+- **It would rewrite who made the change.** It arrives with a later time and our integration account as its author, so it would replace the finance user as the author of the current value.
+- **It would add a false entry to history**, an edit nobody made.
+- **It could create a second copy of a record** (9.3).
+
+So the rule has to recognise our own change when it comes back.
+
+### 9.2 The rule: an id that travels with the change
+
+1. Every call we make to Salesforce carries an **`originId`**: the id of the `outbound_queue` entry it came from. That entry already lists the `change_ids` it carries.
+2. Salesforce copies `originId` into the webhook it sends for that change.
+3. On a webhook, after the duplicate check (5.2 step 3): **if `originId` matches one of our queue entries, the change is ours.** Then we:
+   - record the `eventId`, so a repeat of this webhook is also ignored;
+   - fill in `salesforce_applied_at` on those changes with the webhook's `occurredAt` (7.5);
+   - write **no** history row, change **no** value, change **no** author, and queue **nothing**.
+4. A webhook with no `originId` is a real Salesforce edit and takes the normal path (5.2).
+
+*Assumption (A16):* Salesforce can accept an `originId` on a call and return it in the webhook. This is a field we add to the brief's sample webhook. The reason: it is the only exact way to tell our own change from a sales user's change to the same field.
+
+Edges:
+
+- **Salesforce altered what we sent**, for example reformatted a phone number. We compare the webhook's values with the values we sent. Any field that differs is applied as a Salesforce edit under 7.2, and is not sent back. The fields that match are ignored as above.
+- **We re-sent an update after a lost reply**, so two webhooks come back with one `originId`. Both are recognised and ignored. `salesforce_applied_at` keeps the earlier time.
+- **An `originId` we do not recognise** is treated as a normal Salesforce edit and logged.
+
+### 9.3 The webhook for our own create that arrives before the reply
+
+| Step | What happens |
+|---|---|
+| 1 | We send a create for a portal record. It has our `id` but no `salesforce_id` yet. |
+| 2 | Salesforce makes the record and sends the webhook. |
+| 3 | The webhook reaches us **before** the reply to our create has been stored. |
+| 4 | Looked up by `salesforce_id`, the record is unknown. Without the rule we would create a second record. |
+| 5 | With the rule: `originId` leads to the queue entry, and the entry leads to our record. We store the `salesforce_id` from the webhook on that record and create nothing. |
+| 6 | The reply to the create arrives. The `salesforce_id` is already there; we mark the entry `done`. |
+
+### 9.4 If Salesforce cannot carry the id
+
+This is not the design; it is what we would be left with if A16 is refused.
+
+We would recognise our own change by its contents: the author is our integration account, and the record, fields and values match a call we sent in the last few minutes that has no `salesforce_applied_at` yet. For the create in 9.3, we would answer 503 to a webhook for an unknown record authored by our integration account, and let Salesforce's retry (A12) arrive after the id is stored.
+
+It is weaker in two ways: it breaks if anyone else uses the integration account, and two similar edits close together can be mismatched. We would tell the client that author and history accuracy depend on A16.
 
 ## 10. The 6-hour outage
 *To do. Numbers in 1.5, priority in 1.4.*
