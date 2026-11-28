@@ -8,8 +8,9 @@ Tequity Round 1 exercise. Design first; code only if time allows.
 2. `docs/problem-understanding.html` - the brief restated block by block
 3. `docs/PRD-system.md` - what we are building: goals, requirements, hard cases, open questions
 4. `docs/PRD-assignment.md` - what the submission must contain and how it is judged
-5. `DESIGN.md` - the design document (the main deliverable), filled section by section
-6. `chats/` - full AI chat history, unedited
+5. `DESIGN.md` - the design document, short version: every rule, table and the arithmetic (the main deliverable)
+6. `docs/DESIGN-full.md` - the same design in full, with reasoning, edge cases and worked examples; build from this one
+7. `chats/` - full AI chat history, unedited
 
 ## How the work is done
 
