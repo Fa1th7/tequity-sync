@@ -189,7 +189,7 @@ A webhook that changes two fields produces two rows sharing one `salesforce_even
 |---|---|
 | `id` | Queue entry id |
 | `record_id` | Which record. Entries for one record are sent in the order they were queued. |
-| `kind` | `create` or `update` |
+| `kind` | `create`, `update`, or `repair` (7.7) |
 | `change_ids` | The edits this call carries |
 | `status` | `pending`, `sending`, `done`, or `rejected` |
 | `attempts`, `next_attempt_at`, `last_error` | Retry bookkeeping |
@@ -298,7 +298,7 @@ Decision: apply, then answer. We do not accept a webhook, answer 200, and apply 
 ### 5.5 Two things the inbound path never does
 
 - **It makes no calls to Salesforce.** Applying a webhook needs nothing fetched, so the whole 100 requests/s cap stays available for outbound.
-- **It queues nothing for Salesforce.** A change that came from Salesforce is not sent back to it (section 9).
+- **It queues nothing for Salesforce.** A change that came from Salesforce is not sent back to it (section 9). The one exception is the repair call in 7.7.
 
 ## 6. Outbound path: from a portal edit to a Salesforce API call
 
@@ -484,6 +484,32 @@ What limits the damage:
 
 *Question for the client (OQ-9):* does Salesforce give a per-record version or sequence number? *If yes:* we would order Salesforce-side edits by it rather than by time, which removes ties and millisecond collisions on that side. Cross-side comparison would still use time.
 
+### 7.7 When our older edit lands on top of a newer Salesforce edit
+
+The rules above decide the right value on **our** side. They do not, alone, guarantee Salesforce ends up with it.
+
+| Time | Event | Portal | Salesforce |
+|---|---|---|---|
+| 10:00 | Finance sets city to Noida. It waits in the queue. | Noida | (old) |
+| 10:05 | Sales sets city to Gurugram. The webhook is delayed. | Noida | Gurugram |
+| 10:06 | Our queued call lands. | Noida | **Noida** |
+| 10:07 | The 10:05 webhook arrives. 10:05 is later than 10:00, so Gurugram wins on our side. | **Gurugram** | Noida |
+
+The copies now disagree, and the correct value, Gurugram, has been overwritten in Salesforce. In normal running the window for this is a second or two. During the catch-up after an outage it is as long as the drain.
+
+The check in 7.4 cannot prevent it, because at 10:06 we had not yet heard about the 10:05 edit.
+
+**Rule: detect it and send one repair call.**
+
+- **Detect.** For a field, the current value on our side comes from a Salesforce edit that happened at time *S*, and one of our own writes to that field has `salesforce_applied_at` later than *S*. Then Salesforce is holding our older value. Both times are on Salesforce's clock, so this comparison is exact and does not depend on the two clocks agreeing.
+- **When we check.** Whenever a Salesforce edit wins a field, and whenever `salesforce_applied_at` is filled in (9.2).
+- **Repair.** Queue one call, of kind `repair`, that sets the field in Salesforce to the current value. It goes through the same queue, limiter and still-current check as any other call, and carries an `originId`, so the webhook it causes is recognised and ignored.
+- **History.** No new edit is recorded; nobody made one. Our older edit is already `superseded`. The repair is recorded on its queue entry, linked to the edit it restored.
+
+This is the one deliberate exception to "nothing that came from Salesforce is sent back to Salesforce". It cannot loop: a repair is only ever triggered by a new edit made by a person in Salesforce, and its own webhook is ignored.
+
+*Alternative we would ask the client about:* a way to tell Salesforce "apply this update only if the record has not changed since time T". That would stop our stale write from landing at all, but it is one more feature the brief does not give us.
+
 ## 8. Rule for a duplicate webhook, and for an older webhook after a newer one
 
 ### 8.1 Duplicate webhook
@@ -534,7 +560,7 @@ Only a portal save puts an entry in `outbound_queue`. Applying a webhook never d
 one portal edit -> one accepted call to Salesforce -> one webhook back -> zero calls
 ```
 
-The chain ends there by construction. Nothing we receive from Salesforce is ever sent to Salesforce.
+The chain ends there by construction. Nothing we receive from Salesforce is sent back to Salesforce, with one bounded exception: the repair call in 7.7, which is triggered only by a new edit a person made in Salesforce and whose own webhook is ignored.
 
 That is not enough by itself, though. The webhook that comes back for our own update would still do damage if we treated it as an ordinary Salesforce edit:
 
@@ -648,6 +674,8 @@ For each field, compare what Salesforce holds with what we hold.
 
 A record the read returns that we have never seen was created in Salesforce during the window; we create it, marked `recovery`.
 
+**Our own stale write is not a Salesforce edit.** If Salesforce holds a value that differs from ours but equals a value we sent ourselves and have since superseded, that is the case in 7.7. We do not apply it; we make sure a repair call is queued.
+
 **Limit, stated plainly:** in the last row the record's time may come from a change to a *different* field, so Salesforce can win a field it actually changed earlier than we did. We accept this because we cannot know better without per-field times, it follows the standing rule that Salesforce wins when we cannot tell, and the portal edit remains in history with its author.
 
 **History for the window** is one `recovery` entry per changed field (A8). If the real webhooks arrive late after all, they take the normal path and carry the true author and time.
@@ -700,7 +728,7 @@ The 30-second target applies again once the queue is empty, about 121 minutes af
 | No "changed since" query at all (A6) | A full comparison of 5,000,000 records, one per request, is 5,000,000 / 80 = 62,500 s, about 17 hours |
 
 ## 11. Three numbers to watch
-*To do. Candidates so far: sync delay per edit (7.5); difference between the two clocks (7.6); age of the oldest entry in the queue (6.3); rejections by reason (6.6); changes found by the hourly read that no webhook delivered (10.6).*
+*To do. Candidates so far: sync delay per edit (7.5); difference between the two clocks (7.6); age of the oldest entry in the queue (6.3); rejections by reason (6.6); changes found by the hourly read that no webhook delivered (10.6); repair calls per hour (7.7).*
 
 ## 12. What we are leaving out
 *To do. Collected so far:*
