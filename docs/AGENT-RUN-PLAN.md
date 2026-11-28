@@ -5,6 +5,7 @@ What to build is in `docs/DESIGN-full.md`. Agents implement its rules by section
 
 - **Parallel limit:** 5 agents at once.
 - **Shape:** 6 phases. Start with 1 agent, fan out to 5, narrow to 2, widen to 3, widen to 5, end with 1.
+- **Reviews:** every agent's commits are reviewed before they merge, and every phase is reviewed as a whole before the next one starts (section 6).
 - **Status:** plan only. No code has been written.
 
 ---
@@ -17,7 +18,8 @@ What to build is in `docs/DESIGN-full.md`. Agents implement its rules by section
 4. **Commit messages state the decision** and the design section, e.g. `Apply rule 7.2: later time wins per field, Salesforce wins a tie`.
 5. **Tests use `node:test`.** An agent is done when its own tests pass and it has listed the design sections it implemented.
 6. **Every agent's full transcript is saved unedited** to `chats/agents/p<phase>-<name>.md`. The brief asks for every AI chat used for the task; agent runs count.
-7. **Inject the clock.** Nothing calls `Date.now()` directly; time comes from a clock passed in, so ordering tests are exact.
+7. **Small commits, one decision each.** One rule or one behaviour, with its test, per commit. Small commits are what make the reviews in section 6 able to find a problem at the point it was introduced.
+8. **Inject the clock.** Nothing calls `Date.now()` directly; time comes from a clock passed in, so ordering tests are exact.
 
 ## 2. What the brief requires of the code
 
@@ -75,9 +77,9 @@ test/          one folder per owner, same ownership as above
 | **2 The two paths** | **2** | Inbound path; outbound path | Phase 1 | A webhook lands in the database; a portal save reaches the fake |
 | **3 Rules that cross the paths** | **3** (2 without stretch) | Own-change rule; down mode and restart; recovery read | Phase 2 | Each rule's tests pass with both paths running |
 | **4 Proof** | **5** (4 without stretch) | Four demo scenarios; repair call | Phase 3 | Each scenario passes alone |
-| **5 Assemble and verify** | **1**, then 1 reviewer | One-command demo; fresh-checkout run; code-against-design check | Phase 4 | A new clone runs the demo with one command |
+| **5 Assemble and verify** | **1**, then the final review | One-command demo; fresh-checkout run; code-against-design check | Phase 4 | A new clone runs the demo with one command |
 
-After every phase the lead merges the branches, runs the full test suite, and commits the merge. The next phase does not start until it is green.
+No phase starts until the one before it has passed both reviews in section 6.
 
 **Why phase 0 is one agent.** Everything depends on the contracts. Two agents inventing interfaces at once is the surest way to make the rest unmergeable.
 
@@ -95,7 +97,56 @@ P0 foundation
                                                                                         * stretch
 ```
 
-## 6. Agent cards
+## 6. Reviews: every commit, every phase, then the whole
+
+The aim is to find a problem where it was introduced, not three phases later. There are three levels, and none can be skipped.
+
+| Level | When | What is reviewed | Who | Gate |
+|---|---|---|---|---|
+| **1 Commit review** | As each agent finishes its branch | That branch, commit by commit | A reviewer agent that did not write it | The branch does not merge until it passes |
+| **2 Phase review** | After all of a phase's branches are merged | The merged whole | One reviewer agent, then the lead (a person) signs off | The next phase does not start until it passes |
+| **3 Final review** | After phase 5 | The whole program against the whole design | A fresh agent that has seen none of the code being written | Nothing is submitted until it passes |
+
+### Level 1: commit review
+
+The reviewer reads the branch one commit at a time and checks each against the agent's card and the design sections it names.
+
+- Does the commit do one thing, and does its message say what was decided?
+- Does the code match the rule in the design, word for word where the design gives a table?
+- Is there a test for it, and would the test fail if the rule were broken?
+- Did the agent edit only the files it owns?
+- Does anything call the real clock, or skip the limiter, or write outside a transaction?
+
+Findings go back to the agent that wrote the code. It fixes them with **new commits**, never by amending, so the history shows what was found and fixed. A commit that mixes several rules is sent back to be split in the follow-up.
+
+### Level 2: phase review
+
+Run on the merged result, because parts that are each correct can still fail to fit.
+
+- The full test suite passes, not only each agent's own tests.
+- Every design section assigned to the phase is implemented, and none is implemented twice in different ways.
+- The contracts from phase 0 were used as written. Any change to a contract is called out; it affects every later agent.
+- The phase's exit check in section 5 passes.
+- Every place the code and the design differ is listed. Each is settled before moving on: change the code, or change the design in its own commit.
+
+The outcome is written to `docs/reviews/phase-<n>.md`: what was checked, what was found, what was fixed, and PASS or FAIL. That file is committed. It is also part of what the brief asks to see: how the work developed.
+
+### How reviews fit the limit of five
+
+Reviewers count towards the five. In a phase with five builders, commit reviews start as builders finish and free a slot. The phase review runs alone, after the merges.
+
+| Phase | Builders | Commit reviews | Phase review |
+|---|---|---|---|
+| 0 | 1 | 1 | 1 |
+| 1 | 5 | 5, as slots free | 1 |
+| 2 | 2 | 2 (can run beside the builders) | 1 |
+| 3 | 3 | 3 (2 beside the builders, 1 after) | 1 |
+| 4 | 5 | 5, as slots free | 1 |
+| 5 | 1 | 1 | Final review |
+
+A reviewer never reviews code it wrote, and never fixes what it finds; it reports. Its transcript is saved to `chats/agents/` like any other.
+
+## 7. Agent cards
 
 ### Phase 0
 
@@ -167,16 +218,15 @@ Each scenario is one file, runs alone, takes its inputs as options, prints a tim
 | **P4-D** | Restart while the fake is down | Fake down; 20 saves; stop and start our process; 20 still pending; fake up; drained at 5 per second, and the fake's own counter never saw more than 5 in a second |
 | **P4-E** *(stretch)* | Repair call (7.7) | Fills `checkRepair()`; scenario reproduces the 10:00 / 10:05 case and shows both sides end equal |
 
-### Phase 5 (1 agent, then 1 reviewer)
+### Phase 5 (1 agent, then the final review)
 
 **P5 Assemble**
 - Builds: `npm run demo` running the scenarios in order; the demo README, including the one stated difference from the design (section 3).
 - Check: delete the folder, clone again, `npm install`, `npm run demo`, on Node 20.
 
-**P5 Review** (a fresh agent that has not seen the code being written)
-- Reads `docs/DESIGN-full.md` and the code, and reports every place they differ. Differences are fixed in the document or the code before submission, each in its own commit.
+**P5 Final review** is review level 3 in section 6.
 
-## 7. What is and is not built
+## 8. What is and is not built
 
 | | Items |
 |---|---|
@@ -186,13 +236,14 @@ Each scenario is one file, runs alone, takes its inputs as options, prints a tim
 
 Whatever is not built stays listed in `DESIGN.md` section 12 as designed but not coded, so the document and the demo do not disagree.
 
-## 8. The prompt each agent starts with
+## 9. The prompt each agent starts with
 
 ```
 You are agent <id> on the two-way sync demo.
 Read docs/DESIGN-full.md sections <list> and docs/AGENT-RUN-PLAN.md sections 1 to 4.
-Your card is "<card name>" in section 6. You may edit only: <files>.
-Work on branch p<phase>-<name>. Commit as you go; each message states the decision and the design section.
+Your card is "<card name>" in section 7. You may edit only: <files>.
+Work on branch p<phase>-<name>. Make small commits, one decision each; each message states the decision and the design section.
+Your commits will be reviewed one by one before they merge. Fix findings with new commits; never amend.
 Write tests with node:test. You are done when your tests pass.
 If the design is unclear or you believe it is wrong, stop and report. Do not change the rule in code.
 Finish by listing: design sections implemented, tests added, anything you could not do.
