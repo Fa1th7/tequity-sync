@@ -1,6 +1,6 @@
 # Design: two-way sync of customer and contact records
 
-Status: in progress. Sections 1, 4 and 7 are closed. The rest is filled chunk by chunk.
+Status: in progress. Sections 1, 4, 5, 7 and 8 are closed. The rest is filled chunk by chunk.
 Background and requirement IDs (G, FR, NFR, HC, OQ, D) are in `docs/PRD-system.md`.
 
 ---
@@ -106,6 +106,9 @@ Assigned to the section that must close them. Full wording in `docs/PRD-system.m
 |---|---|---|
 | A9 | A list of Salesforce users is available to match people by email | 4.9 |
 | A10 | The record API response does not include the time Salesforce applied the change | 7.5 |
+| A11 | Each webhook carries a signature made with a shared secret | 5.1 |
+| A12 | Salesforce retries a webhook that did not get a 200 | 5.1 |
+| A13 | A re-sent event keeps its `eventId` | 8.1 |
 
 ---
 
@@ -243,8 +246,58 @@ One consequence to remember: we call Salesforce through a single integration acc
 
 *Assumption (A9):* portal accounts come from our own user table. Salesforce users come from a user list or export that the brief does not mention. *If the other way:* with no Salesforce user list, `salesforce_user_id` stays empty, every person falls back to email, and the design still works.
 
-## 5. Inbound path
-*To do. Agreed so far: duplicates are caught on Salesforce's `eventId`, recorded in the same transaction that applies the change.*
+## 5. Inbound path: from webhook to our database
+
+### 5.1 The interface
+
+Salesforce sends `POST /webhooks/salesforce` over HTTPS, with the body shown in the brief's sample.
+
+| Our answer | Meaning | What Salesforce should do |
+|---|---|---|
+| 200 | Applied, or already applied before (duplicate) | Nothing more |
+| 400 | The body is malformed or names a field or object type we do not know | Not retry; it will never succeed |
+| 401 | The signature check failed | Not retry |
+| 500 / 503 | We could not save it | Retry later |
+
+*Assumption (A11):* each webhook carries a signature made with a secret shared between Salesforce and us, so we can tell it is genuine (OQ-10). This is a field we add to the brief's sample; the reason is that the endpoint is on the public internet and anyone can post to it. *If the other way:* with no signature we would restrict the endpoint to Salesforce's network addresses, which is weaker.
+
+*Assumption (A12):* Salesforce retries a webhook that did not get a 200, at least for a while (OQ-11). *If the other way:* a webhook we fail to save is simply missing, and is recovered the same way as webhooks lost in an outage (section 10). Nothing else in the design changes.
+
+### 5.2 The steps
+
+In this order. Nothing is stored before step 3.
+
+1. **Verify the signature.** Fails: answer 401, store nothing.
+2. **Check the shape.** Required fields present, `objectType` is customer or contact, every name in `changedFields` is one of the fields in scope. Fails: answer 400, store nothing.
+3. **Record the event.** Insert `eventId` into `inbound_events`. If it is already there, this is a duplicate: answer 200 and stop (section 8.1).
+4. **Find the record** by `salesforce_id`. If there is none, create it (5.3).
+5. **Apply each changed field** with the rule in 7.2, writing one `changes` row per field and updating `field_values` where the edit wins.
+6. **Answer 200.**
+
+Steps 3 to 5 are one Postgres transaction. If anything fails or we crash part-way, none of it is saved, we answer 500 or do not answer, and Salesforce's retry starts clean.
+
+### 5.3 A webhook for a record we do not have
+
+- **It is a new record created in Salesforce.** We create a `records` row with that `salesforce_id` and `created_from = salesforce`, then apply the fields.
+- **It is an update whose create we never received**, or the update overtook the create. We do the same: create the row and apply the fields we were given. The other fields stay empty until their webhook arrives. When the create does arrive late, the rule in 7.2 fills in each field that has no newer value and leaves alone any field already set by a later edit.
+- **A contact whose customer we do not have yet:** kept with a pending link (4.6).
+
+In a contact webhook the `customer` value is the customer's Salesforce id; we translate it to our own id before storing.
+
+### 5.4 We answer only after the change is saved
+
+Decision: apply, then answer. We do not accept a webhook, answer 200, and apply it later.
+
+- **Why:** not losing a change is the priority. With apply-then-answer there is no moment at which Salesforce believes we have an event that exists only in memory.
+- **Cost:** in a burst, webhooks are handled only as fast as we can apply them. Salesforce waits or retries; nothing is lost.
+- **Is it fast enough:** the assumed peak is 20 webhooks per second (A3). Each is one small transaction of a few row writes, which is far below what one Postgres instance handles.
+
+*If the other way:* if Salesforce demands an answer within a time we cannot meet during bursts, we would switch to save-then-apply: store the raw webhook in `inbound_events` (it already has a `payload` column), answer 200, and apply from that table. The event is still on disk before we answer, so the no-loss property holds.
+
+### 5.5 Two things the inbound path never does
+
+- **It makes no calls to Salesforce.** Applying a webhook needs nothing fetched, so the whole 100 requests/s cap stays available for outbound.
+- **It queues nothing for Salesforce.** A change that came from Salesforce is not sent back to it (section 9).
 
 ## 6. Outbound path
 *To do. Agreed so far: every portal edit goes through a durable queue, written in the same transaction as the edit, never called directly. The limiter sits on the worker that drains the queue. Each portal edit gets a change id we generate.*
@@ -332,8 +385,45 @@ What limits the damage:
 
 *Question for the client (OQ-9):* does Salesforce give a per-record version or sequence number? *If yes:* we would order Salesforce-side edits by it rather than by time, which removes ties and millisecond collisions on that side. Cross-side comparison would still use time.
 
-## 8. Rule for a duplicate and for an older webhook after a newer one
-*To do (chunk 3). The comparison in 7.2 already decides an older webhook after a newer one: it is written to history as `superseded` and the value does not change.*
+## 8. Rule for a duplicate webhook, and for an older webhook after a newer one
+
+### 8.1 Duplicate webhook
+
+**Rule: an `eventId` is applied once.** `eventId` is the primary key of `inbound_events`, and the insert happens in the same transaction as the changes it causes (5.2, step 3).
+
+| Situation | What happens |
+|---|---|
+| Same webhook arrives a second time | The insert finds the id already present. We answer 200 and do nothing else. No value changes and no second history row is written. |
+| Two copies arrive at the same instant | The database lets one insert through; the other waits, then finds the id present, and is treated as above. |
+| We crash after applying but before answering | The transaction either committed or did not. Salesforce retries; if it committed, the retry is a duplicate; if not, it is applied fresh. |
+
+Why the id and the changes must be in **one** transaction: if we recorded the id first and crashed before applying, the retry would look like a duplicate and the change would be lost. If we applied first and crashed before recording the id, the retry would write the history rows twice.
+
+We use Salesforce's own `eventId` and not a fingerprint of the content. Two genuine edits can set the same field to the same value, and both belong in history.
+
+*Assumption (A13):* when Salesforce re-sends an event it keeps the same `eventId`. *If the other way:* the value still comes out right, because the two copies have the same time and the same content, but history would show the edit twice. We would then also reject an edit that matches an existing one on record, field, time, value and actor.
+
+### 8.2 An older webhook that arrives after a newer one
+
+**Rule: arrival order is ignored. Each field of the webhook is compared by `occurredAt` with that field's current value (7.2).**
+
+Example. Two phone edits on one contact, delivered in reverse:
+
+| Arrives | Event | `occurredAt` | Field | Result |
+|---|---|---|---|---|
+| First | `evt_1002` | 11:30:09 | phone = B | Later than what we hold. Phone becomes B. `applied` |
+| Second | `evt_1001` | 11:30:04 | phone = A | Earlier than 11:30:09. Phone stays B. Written to history as `superseded` |
+
+History then shows both edits, in their true order, with who made each. Had they arrived in the right order, A would have been `applied` and then replaced by B; the final value is the same either way.
+
+Two details that follow from comparing per field:
+
+- An older webhook is **not** thrown away as a whole. If it touches a field that no newer edit has changed, that field is applied.
+- A single webhook can be applied for one field and superseded for another.
+
+### 8.3 Both at once
+
+A duplicate of an older event is caught by 8.1 before 8.2 is reached. No special case is needed.
 
 ## 9. Rule that stops a loop
 *To do.*
