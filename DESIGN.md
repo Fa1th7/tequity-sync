@@ -1,6 +1,6 @@
 # Design: two-way sync of customer and contact records
 
-Status: in progress. Sections 1 and 4 are written; 4.9 has one open point. The rest is filled chunk by chunk.
+Status: in progress. Sections 1 and 4 are closed. The rest is filled chunk by chunk.
 Background and requirement IDs (G, FR, NFR, HC, OQ, D) are in `docs/PRD-system.md`.
 
 ---
@@ -112,7 +112,7 @@ Assigned to the section that must close them. Full wording in `docs/PRD-system.m
 
 The unit of truth is the **field**, not the record. The brief's own story needs it: a phone edit from Salesforce and a city edit from the portal on the same contact must both survive, and each has its own author and time. One "last updated" per record cannot express that.
 
-Everything is in Postgres. Five tables.
+Everything is in Postgres. Six tables: five for records and sync, one for people (4.9).
 
 ### 4.1 `records`: one row per customer or contact
 
@@ -205,9 +205,35 @@ We keep all history and delete nothing. A retention policy is out of this weeken
 
 Upper bound on growth: both sides at their assumed peak for a full day is 40 x 86,400 = 3,456,000 rows per day; a real day is far lower. `changes` is partitioned by month so that a future policy can archive whole months without touching the rest.
 
-### 4.9 Still open in this section
+### 4.9 People: owners and actors (closes OQ-13)
 
-- **Owners and actors (OQ-13).** How people are identified across the two systems. Proposal on the table: store the email addresses we are given and assume one email means one person on both sides. Not yet agreed.
+Two different things refer to people:
+
+- **Owner** is a field on the record. It syncs like phone or city.
+- **Actor** is who made an edit: `changedBy` on a webhook, `editedBy` on a portal save. It goes into `changes`.
+
+The two systems have separate user accounts, so the same person may be known on one side only, or be written differently on each.
+
+**Rule: match when we can, fall back to the email when we cannot.**
+
+A sixth table, `people`:
+
+| Column | Meaning |
+|---|---|
+| `email` | Lower-cased. Primary key. |
+| `portal_user_id` | Their portal account, if they have one |
+| `salesforce_user_id` | Their Salesforce user, if known |
+| `display_name` | Name to show |
+
+- Every owner or actor value is stored **as received**, and also looked up in `people` by email.
+- **Matched:** the portal shows one person with a name, whichever side the value came from.
+- **Not matched:** the email is kept and shown as it is. An edit is never blocked or dropped because a person is unknown.
+- History always keeps the value as received, so a later change to the matching never rewrites what was recorded.
+- **Outbound owner:** if the person has a `salesforce_user_id` we send that; otherwise we send the email. If Salesforce refuses the owner, it follows the rejection path in section 6.
+
+One consequence to remember: we call Salesforce through a single integration account, so Salesforce's own records show that account as the author of every portal edit. The real author of a portal edit exists only in our `changes` table.
+
+*Assumption (A9):* portal accounts come from our own user table. Salesforce users come from a user list or export that the brief does not mention. *If the other way:* with no Salesforce user list, `salesforce_user_id` stays empty, every person falls back to email, and the design still works.
 
 ## 5. Inbound path
 *To do. Agreed so far: duplicates are caught on Salesforce's `eventId`, recorded in the same transaction that applies the change.*
