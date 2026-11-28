@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System design: two-way sync of customers and contacts</title>
+<style>
+:root{--ink:#16181d;--mute:#5b6270;--line:#d9dde4;--bg:#f6f7f9;--card:#fff;--sf:#0b6bcb;--us:#0f7b55;--warn:#b45309;--bad:#b42318;--soft-sf:#e8f1fb;--soft-us:#e6f4ee;--soft-warn:#fdf3e3;--soft-bad:#fdecea}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1000px;margin:0 auto;padding:32px 20px 80px}
+h1{font-size:32px;line-height:1.2;margin:0 0 8px}
+h2{font-size:22px;margin:0 0 4px}
+h3{font-size:16px;margin:0 0 6px}
+p{margin:0 0 10px}
+.sub{color:var(--mute)}
+nav{position:sticky;top:0;background:rgba(246,247,249,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);z-index:5}
+nav div{max-width:1000px;margin:0 auto;padding:10px 20px;display:flex;gap:6px;flex-wrap:wrap}
+nav a{font-size:13px;text-decoration:none;color:var(--ink);padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:#fff}
+nav a:hover{background:var(--ink);color:#fff}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px;margin:16px 0;scroll-margin-top:64px}
+.num{display:inline-block;font-size:12px;font-weight:700;color:var(--mute);letter-spacing:.08em;text-transform:uppercase;margin-bottom:6px}
+.grid{display:grid;gap:12px}
+.g2{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+.g3{grid-template-columns:repeat(auto-fit,minmax(210px,1fr))}
+.g4{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+.box{border:1px solid var(--line);border-radius:10px;padding:14px;background:#fff}
+.box p:last-child,.box ul:last-child{margin-bottom:0}
+.sf{border-color:var(--sf);background:var(--soft-sf)}
+.us{border-color:var(--us);background:var(--soft-us)}
+.warn{border-color:var(--warn);background:var(--soft-warn)}
+.bad{border-color:var(--bad);background:var(--soft-bad)}
+.tag{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;border:1px solid currentColor;margin-bottom:6px}
+.t-sf{color:var(--sf)}.t-us{color:var(--us)}.t-warn{color:var(--warn)}.t-bad{color:var(--bad)}
+ul{margin:0 0 10px;padding-left:20px}
+li{margin:3px 0}
+code{font:13px/1.4 ui-monospace,Menlo,Consolas,monospace;background:#eef0f3;padding:1px 5px;border-radius:4px}
+pre{background:#16181d;color:#e8eaee;padding:14px;border-radius:10px;overflow:auto;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;margin:0}
+.big{font-size:28px;font-weight:700;line-height:1.1}
+.flow{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));counter-reset:s}
+.flow .box{counter-increment:s;position:relative;padding-top:34px}
+.flow .box::before{content:counter(s);position:absolute;top:10px;left:14px;width:20px;height:20px;border-radius:50%;background:var(--ink);color:#fff;font-size:12px;font-weight:700;display:grid;place-items:center}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute)}
+.tw{overflow-x:auto}
+/* architecture */
+.arch{display:grid;grid-template-columns:1fr 1.05fr 1.5fr;gap:0;align-items:stretch}
+.col{display:flex;flex-direction:column;gap:10px}
+.user{text-align:center;font-size:13px;color:var(--mute)}
+.down{text-align:center;color:var(--mute);font-size:12px;line-height:1}
+.mid{display:flex;flex-direction:column;justify-content:center;gap:30px;padding:0 8px}
+.path{text-align:center;font-size:13px}
+.path b{display:block}
+.arrow{height:2px;background:var(--ink);position:relative;margin:6px 0}
+.arrow.r::after,.arrow.l::after{content:"";position:absolute;top:-5px;border:6px solid transparent}
+.arrow.r::after{right:-2px;border-left-color:var(--ink)}
+.arrow.l::after{left:-2px;border-right-color:var(--ink)}
+.net{font-size:11px;color:var(--mute);text-align:center;border:1px dashed var(--line);border-radius:8px;padding:4px}
+.inner{display:grid;gap:8px}
+.proc{border:1px solid var(--us);border-radius:8px;padding:8px 10px;background:#fff;font-size:14px}
+.db{border:2px solid var(--us);border-radius:8px;padding:8px 10px;background:#fff;font-size:14px;text-align:center;font-weight:600}
+@media(max-width:760px){.arch{grid-template-columns:1fr}.mid{padding:14px 0}}
+footer{color:var(--mute);font-size:13px;margin-top:28px}
+</style>
+</head>
+<body>
+<nav><div>
+<a href="#s1">1 Picture</a><a href="#s2">2 Data</a><a href="#s3">3 Core rule</a><a href="#s4">4 Inbound</a><a href="#s5">5 Outbound</a><a href="#s6">6 Four rules</a><a href="#s7">7 Loop</a><a href="#s8">8 Repair</a><a href="#s9">9 Outage</a><a href="#s10">10 Watch</a><a href="#s11">11 Assumptions</a>
+</div></nav>
+<div class="wrap">
+
+<h1>System design: two-way sync of customers and contacts</h1>
+<p class="sub">A readable tour of the design. Every rule here is stated in full in <a href="../DESIGN.md">DESIGN.md</a> (short) and <a href="DESIGN-full.md">docs/DESIGN-full.md</a> (complete, with reasoning). Section numbers in brackets point there.</p>
+
+<section>
+<span class="num">In one paragraph</span>
+<p style="font-size:18px">Sales users edit customers and contacts in Salesforce. Finance and customer-success users edit the same records in our portal. We keep the two copies in agreement, <b>field by field</b>, never lose an edit or who made it, and recover by ourselves after Salesforce has been unreachable for six hours.</p>
+<div class="grid g4" style="margin-top:14px">
+<div class="box"><div class="big">30 s</div><p>worst-case sync while both are up; one to two seconds in practice</p></div>
+<div class="box"><div class="big">80 / s</div><p>our send rate, under Salesforce's cap of 100</p></div>
+<div class="box"><div class="big">121 min</div><p>to catch up after a 6-hour outage</p></div>
+<div class="box"><div class="big">5M</div><p>records, tracked per field</p></div>
+</div>
+</section>
+
+<section id="s1">
+<span class="num">1 · Design section 2</span><h2>The picture</h2>
+<p class="sub">Two systems, each with its own database. HTTPS over the public internet is the only path between them.</p>
+<div class="arch">
+  <div class="col">
+    <div class="user">Sales user</div><div class="down">uses ↓</div>
+    <div class="box sf"><span class="tag t-sf">THE CLIENT'S</span><h3>Salesforce CRM</h3><p>Own database. Exists already and stays as it is.</p></div>
+  </div>
+  <div class="mid">
+    <div class="path"><b>(A) Salesforce calls us</b>webhook<div class="arrow r"></div><span class="sub">not counted against the cap</span></div>
+    <div class="net">public internet · HTTPS only<br>messages can be lost, repeated, late, out of order</div>
+    <div class="path"><b>(B) We call Salesforce</b>record API<div class="arrow l"></div><span class="sub">at most 100 per second, retries included</span></div>
+  </div>
+  <div class="col">
+    <div class="user">Finance / customer-success user</div><div class="down">uses ↓</div>
+    <div class="box us"><span class="tag t-us">OURS</span><h3>Tequity portal</h3>
+      <div class="inner">
+        <div class="proc"><b>Process 1: endpoint</b><br>receives webhooks (A) and portal saves</div>
+        <div class="db">Postgres</div>
+        <div class="proc"><b>Process 2: sync worker</b><br>drains the queue, makes every call (B), through one limiter</div>
+      </div>
+    </div>
+  </div>
+</div>
+<p style="margin-top:12px">The two processes never call each other. The only thing that passes between them is rows in the database. Either can restart without the other noticing.</p>
+</section>
+
+<section id="s2">
+<span class="num">2 · Design section 4</span><h2>What we store</h2>
+<p><b>The unit of truth is the field, not the record.</b> A phone edit and a city edit on one contact have different authors and times, and both must survive.</p>
+<div class="grid g3">
+<div class="box"><h3><code>records</code></h3><p>One row per customer or contact. <b>Our own id is the key.</b> The Salesforce id is a separate column, empty until Salesforce accepts the create.</p></div>
+<div class="box"><h3><code>field_values</code></h3><p>The current value of every field, with when it was set, by whom, and from which side.</p></div>
+<div class="box us"><h3><code>changes</code></h3><p><b>The history.</b> One row per field edit from either side. Only ever added to. An edit that loses is still recorded, as <code>superseded</code>.</p></div>
+<div class="box"><h3><code>inbound_events</code></h3><p>The id of every webhook already taken. This is what makes a duplicate harmless.</p></div>
+<div class="box"><h3><code>outbound_queue</code></h3><p>Every call waiting for Salesforce. Written in the same transaction as the edit, so it survives a restart.</p></div>
+<div class="box"><h3><code>people</code></h3><p>Matches a person across the two systems by email. No match: we keep and show the email.</p></div>
+</div>
+<p style="margin-top:12px"><b>One transaction per edit.</b> The value, its history row and the queued call are written together or not at all, so a crash cannot leave them disagreeing.</p>
+</section>
+
+<section id="s3">
+<span class="num">3 · Design section 7</span><h2>The core rule: which edit is current</h2>
+<p class="sub">Every other rule depends on this one, so it was designed first.</p>
+<div class="grid g2">
+<div class="box"><h3>The deciding time</h3>
+<div class="tw"><table>
+<tr><th>Edit from</th><th>Time used</th><th>Author</th></tr>
+<tr><td>Webhook</td><td><code>occurredAt</code>, Salesforce's clock</td><td><code>changedBy</code></td></tr>
+<tr><td>Portal save</td><td>Our database's time at save</td><td>The logged-in session</td></tr>
+</table></div>
+<p style="margin-top:8px">Never the browser's clock. A save is never stamped earlier than the value it replaces.</p></div>
+<div class="box us"><h3>The rule, per field</h3>
+<div class="tw"><table>
+<tr><th>Incoming edit is</th><th>Result</th></tr>
+<tr><td>Later</td><td>Becomes current</td></tr>
+<tr><td>Earlier</td><td>Value stays; edit recorded as superseded</td></tr>
+<tr><td>Exactly equal, one from each side</td><td><b>Salesforce wins</b></td></tr>
+</table></div>
+<p style="margin-top:8px">Edits to <b>different</b> fields are never compared. Both apply.</p></div>
+</div>
+<div class="box warn" style="margin-top:12px"><span class="tag t-warn">THE PROPERTY THAT MAKES EVERYTHING ELSE WORK</span><p>The final value depends only on <b>which edits exist</b>, not on the order they arrive. The same webhooks delivered twice, late, or in any order end at the same value.</p></div>
+<p class="sub" style="margin-top:10px">Known weak spot, stated openly: comparing across sides trusts two clocks to roughly agree. We measure the gap and alert on it (section 10 below).</p>
+</section>
+
+<section id="s4">
+<span class="num">4 · Design section 5</span><h2>Inbound: a webhook arrives</h2>
+<div class="flow">
+<div class="box"><h3>Verify the signature</h3><p>Fails: answer 401, store nothing.</p></div>
+<div class="box"><h3>Check the shape</h3><p>Fields outside our nine are ignored, not refused.</p></div>
+<div class="box us"><h3>Record the event id</h3><p>Already there: it is a duplicate. Answer 200 and stop.</p></div>
+<div class="box us"><h3>Is it our own change?</h3><p>If it carries our <code>originId</code>, note the time and stop.</p></div>
+<div class="box us"><h3>Find or create the record</h3><p>Looked up by Salesforce id.</p></div>
+<div class="box us"><h3>Apply each field</h3><p>The core rule, one history row per field.</p></div>
+<div class="box"><h3>Answer 200</h3><p>Only after everything is saved.</p></div>
+</div>
+<p style="margin-top:12px">The green steps are <b>one transaction</b>. We answer only after the change is saved, so there is never a moment when Salesforce thinks we hold something that exists only in memory. The inbound path makes no calls to Salesforce, so the whole cap is left for outbound.</p>
+</section>
+
+<section id="s5">
+<span class="num">5 · Design section 6</span><h2>Outbound: a portal user saves</h2>
+<div class="flow">
+<div class="box us"><h3>Save</h3><p>Edit, value and queue row in one transaction. The user sees "saved". Salesforce is not called here.</p></div>
+<div class="box"><h3>Worker picks it up</h3><p>Within a second. In order per record.</p></div>
+<div class="box"><h3>Still current?</h3><p>If a later edit replaced it, it is not sent.</p></div>
+<div class="box warn"><h3>Limiter</h3><p>80 calls per second. Every call of every kind passes through it.</p></div>
+<div class="box sf"><h3>Call Salesforce</h3><p>One call carries all waiting fields of that record.</p></div>
+</div>
+<h3 style="margin-top:16px">What we do with each answer</h3>
+<div class="tw"><table>
+<tr><th>Salesforce answers</th><th>We do</th></tr>
+<tr><td>Accepted</td><td>Mark done, note the time.</td></tr>
+<tr><td>Slow down</td><td>Keep the entry. Pause all sending for the time stated.</td></tr>
+<tr><td>No usable answer</td><td>Keep the entry. Retry after 1 s, 2 s, 4 s, up to 60 s. After 10 failures in a row: <b>down mode</b>, one test call every 10 seconds.</td></tr>
+<tr><td>Rejected</td><td>Do not retry. Put the field back to the last value both sides agreed on, keep Salesforce's reason in full, and tell the user.</td></tr>
+</table></div>
+<p style="margin-top:10px">We always queue, never call directly and queue only on failure: a crash between the save and the call would lose the edit.</p>
+</section>
+
+<section id="s6">
+<span class="num">6 · The brief's four required rules</span><h2>Four rules at a glance</h2>
+<div class="grid g2">
+<div class="box bad"><span class="tag t-bad">DUPLICATE WEBHOOK · 8.1</span><h3>An event id is applied once</h3><p>The id is a primary key, inserted in the same transaction as its changes. A second delivery finds it present: 200, nothing changes, no second history row.</p></div>
+<div class="box bad"><span class="tag t-bad">OLDER AFTER NEWER · 8.2</span><h3>Arrival order is ignored</h3><p>Each field is compared by time. The older edit is recorded as superseded and the value stays. It can still win a field that nothing newer has touched.</p></div>
+<div class="box bad"><span class="tag t-bad">SYNC LOOP · 9</span><h3>An id travels with every call</h3><p>Only a portal save queues a call; applying a webhook never does. Our own change is recognised by the <code>originId</code> Salesforce returns, and is not treated as a new edit.</p></div>
+<div class="box bad"><span class="tag t-bad">SIX-HOUR OUTAGE · 10</span><h3>Queue on disk, read first, then drain</h3><p>Portal edits wait in the queue. When Salesforce returns we first ask what changed there, then drain at 80 per second. 121 minutes.</p></div>
+</div>
+</section>
+
+<section id="s7">
+<span class="num">7 · Design section 9</span><h2>Recognising our own change</h2>
+<p>An endless loop is impossible by construction. But the webhook that comes back for our own update would still overwrite the real author with our integration account, and could create a second copy of a record.</p>
+<div class="flow">
+<div class="box us"><h3>We send a call</h3><p>It carries <code>originId</code>, the id of its queue entry.</p></div>
+<div class="box sf"><h3>Salesforce applies it</h3><p>And sends a webhook that includes the same <code>originId</code>.</p></div>
+<div class="box us"><h3>We recognise it</h3><p>Record when Salesforce applied it. Write no history, change no value, queue nothing.</p></div>
+</div>
+<p style="margin-top:12px">The same id fixes a race: if the webhook for our own create arrives before the reply, it leads us to our record and we attach the Salesforce id instead of creating a second one.</p>
+</section>
+
+<section id="s8">
+<span class="num">8 · Design section 7.7</span><h2>The repair call</h2>
+<p class="sub">A flaw found during the design review, and its fix. Our older edit can land in Salesforce on top of a newer one we have not heard about yet.</p>
+<div class="tw"><table>
+<tr><th>Time</th><th>Event</th><th>Portal shows</th><th>Salesforce shows</th></tr>
+<tr><td>10:00</td><td>Finance sets city to Noida. It waits in the queue.</td><td>Noida</td><td>(old)</td></tr>
+<tr><td>10:05</td><td>Sales sets city to Gurugram. The webhook is delayed.</td><td>Noida</td><td>Gurugram</td></tr>
+<tr><td>10:06</td><td>Our queued call lands.</td><td>Noida</td><td><b>Noida</b></td></tr>
+<tr><td>10:07</td><td>The 10:05 webhook arrives. It is later than 10:00, so it wins.</td><td><b>Gurugram</b></td><td>Noida</td></tr>
+<tr><td>10:07</td><td><b>Repair:</b> we see our write landed after the edit that won, and send one call setting Salesforce to Gurugram.</td><td>Gurugram</td><td>Gurugram</td></tr>
+</table></div>
+<p style="margin-top:10px">Detection compares two times that are both on Salesforce's clock, so it is exact. The repair carries an <code>originId</code>, so its own webhook is ignored and it cannot loop.</p>
+</section>
+
+<section id="s9">
+<span class="num">9 · Design section 10</span><h2>The six-hour outage</h2>
+<div class="grid g2">
+<div class="box"><h3>While Salesforce is down</h3><ul>
+<li>Portal users keep working. Saves queue and show as waiting.</li>
+<li>The worker makes one test call every 10 seconds and nothing else: 2,160 calls over six hours, not 1,728,000 wasted tries.</li>
+<li>If our own process restarts, nothing is lost. Everything is in Postgres.</li></ul></div>
+<div class="box us"><h3>When it comes back</h3><ol style="margin:0;padding-left:20px">
+<li><b>Read</b> every record changed in Salesforce since we last knew.</li>
+<li><b>Apply</b> those values.</li>
+<li><b>Drain</b> the queue, oldest first.</li>
+<li>Backfill history, if Salesforce can supply it.</li></ol>
+<p style="margin-top:8px">Reading first is for correctness: we must not send an hours-old edit over a newer Salesforce value.</p></div>
+</div>
+<h3 style="margin-top:16px">A portal edit waited through the outage. Does it still go?</h3>
+<div class="tw"><table>
+<tr><th>Salesforce now holds, for that field</th><th>We do</th></tr>
+<tr><td>The last value both sides agreed on</td><td>Send our edit</td></tr>
+<tr><td>The same value as our edit</td><td>Mark ours done; send nothing</td></tr>
+<tr><td>Something else; record last changed <b>before</b> our save</td><td>Ours wins; send it</td></tr>
+<tr><td>Something else; record last changed <b>after</b> our save</td><td>We cannot tell. <b>Salesforce wins.</b> Ours is recorded as superseded.</td></tr>
+</table></div>
+<h3 style="margin-top:16px">The minutes</h3>
+<pre>backlog           = 20 portal edits/s x 21,600 s        = 432,000 calls
+recovery read     = 576,000 records / 200 per request   = 2,880 requests
+time for the read = 2,880 / 80 per s                    = 36 s
+edits meanwhile   = 20/s x 36 s                         = 720
+drain             = 432,720 calls / (80 - 20) per s     = 7,212 s
+total             = 36 s + 7,212 s = 7,248 s / 60       = 121 minutes</pre>
+<p class="sub" style="margin-top:8px">The same read also runs every hour as a safety check, because a webhook can be lost without any outage. It costs 0.5% of our hourly capacity.</p>
+</section>
+
+<section id="s10">
+<span class="num">10 · Design section 11</span><h2>Three numbers we watch</h2>
+<div class="grid g3">
+<div class="box"><h3>Oldest undelivered queue entry</h3><p>Normal: 1 to 2 seconds.</p><p><b>Call someone:</b> above 30 s for 5 minutes while Salesforce is reachable.</p></div>
+<div class="box"><h3>Changes the hourly read finds that no webhook delivered</h3><p>Normal: 0.</p><p><b>Call someone:</b> more than 100 in one run.</p></div>
+<div class="box"><h3>Gap between Salesforce's clock and ours</h3><p>Normal: under 1 second.</p><p><b>Call someone:</b> above 2 s for 10 minutes.</p></div>
+</div>
+</section>
+
+<section id="s11">
+<span class="num">11 · Design section 1</span><h2>What this design assumes</h2>
+<p class="sub">The brief leaves these open. Each is written down with what changes if the answer goes the other way.</p>
+<div class="tw"><table>
+<tr><th>We assume</th><th>If not</th></tr>
+<tr><td>Peak portal edits: 20 per second</td><td>At 50 per second catch-up is 600 minutes; at 80 it never drains</td></tr>
+<tr><td>A webhook carries only the changed fields</td><td>We compare a full record with what we hold</td></tr>
+<tr><td>We can ask Salesforce what changed since a time, 200 records per request</td><td>Recovery takes about 17 hours, not about 2</td></tr>
+<tr><td>Salesforce returns our <code>originId</code> in the webhook</td><td>We recognise our own change by its content, which is inexact</td></tr>
+<tr><td>Salesforce recognises a repeated create by our record id</td><td>A lost reply can duplicate a record</td></tr>
+<tr><td>Salesforce cannot replay missed events <i>(not assumed)</i></td><td>If it can, history for an outage window is complete instead of partial</td></tr>
+</table></div>
+<p style="margin-top:10px">All sixteen assumptions and twenty open questions are in <a href="../DESIGN.md">DESIGN.md</a> section 1.</p>
+</section>
+
+<footer>
+Read next: <a href="../DESIGN.md">DESIGN.md</a> for every rule in short form · <a href="DESIGN-full.md">DESIGN-full.md</a> for reasoning and edge cases · <a href="AGENT-RUN-PLAN.md">AGENT-RUN-PLAN.md</a> for how it would be built · <a href="problem-understanding.html">problem-understanding.html</a> for the brief restated.
+</footer>
+</div>
+</body>
+</html>
