@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Problem understanding: two-way sync</title>
+<style>
+:root{--ink:#16181d;--mute:#5b6270;--line:#d9dde4;--bg:#f6f7f9;--card:#fff;--sf:#0b6bcb;--us:#0f7b55;--warn:#b45309;--bad:#b42318;--soft-sf:#e8f1fb;--soft-us:#e6f4ee;--soft-warn:#fdf3e3;--soft-bad:#fdecea}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:980px;margin:0 auto;padding:32px 20px 80px}
+h1{font-size:32px;line-height:1.2;margin:0 0 8px}
+h2{font-size:22px;margin:0 0 4px}
+h3{font-size:16px;margin:0 0 6px}
+p{margin:0 0 10px}
+.sub{color:var(--mute)}
+nav{position:sticky;top:0;background:rgba(246,247,249,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);z-index:5}
+nav div{max-width:980px;margin:0 auto;padding:10px 20px;display:flex;gap:6px;flex-wrap:wrap}
+nav a{font-size:13px;text-decoration:none;color:var(--ink);padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:#fff}
+nav a:hover{background:var(--ink);color:#fff}
+.part{margin:44px 0 14px;padding:10px 16px;background:var(--ink);color:#fff;border-radius:10px;font-weight:600;letter-spacing:.02em}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px;margin:16px 0;scroll-margin-top:64px}
+.num{display:inline-block;font-size:12px;font-weight:700;color:var(--mute);letter-spacing:.08em;text-transform:uppercase;margin-bottom:6px}
+.grid{display:grid;gap:12px}
+.g2{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+.g3{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
+.g4{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+.box{border:1px solid var(--line);border-radius:10px;padding:14px;background:#fff}
+.box p:last-child,.box ul:last-child{margin-bottom:0}
+.sf{border-color:var(--sf);background:var(--soft-sf)}
+.us{border-color:var(--us);background:var(--soft-us)}
+.warn{border-color:var(--warn);background:var(--soft-warn)}
+.bad{border-color:var(--bad);background:var(--soft-bad)}
+.tag{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;border:1px solid currentColor;margin-bottom:6px}
+.t-sf{color:var(--sf)}.t-us{color:var(--us)}.t-warn{color:var(--warn)}.t-bad{color:var(--bad)}
+ul{margin:0 0 10px;padding-left:20px}
+li{margin:3px 0}
+code{font:13px/1.4 ui-monospace,Menlo,Consolas,monospace;background:#eef0f3;padding:1px 5px;border-radius:4px}
+pre{background:#16181d;color:#e8eaee;padding:14px;border-radius:10px;overflow:auto;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;margin:0}
+.big{font-size:28px;font-weight:700;line-height:1.1}
+.steps{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));counter-reset:s}
+.steps .box{counter-increment:s;position:relative;padding-top:34px}
+.steps .box::before{content:counter(s);position:absolute;top:10px;left:14px;width:20px;height:20px;border-radius:50%;background:var(--ink);color:#fff;font-size:12px;font-weight:700;display:grid;place-items:center}
+/* diagram */
+.dia{display:grid;grid-template-columns:1fr 1.1fr 1fr;gap:0;align-items:stretch}
+.col{display:flex;flex-direction:column;gap:10px}
+.user{text-align:center;font-size:13px;color:var(--mute)}
+.down{text-align:center;color:var(--mute);font-size:12px;line-height:1}
+.mid{display:flex;flex-direction:column;justify-content:center;gap:26px;padding:0 6px}
+.path{text-align:center;font-size:13px}
+.path b{display:block}
+.arrow{height:2px;background:var(--ink);position:relative;margin:6px 0}
+.arrow.r::after,.arrow.l::after{content:"";position:absolute;top:-5px;border:6px solid transparent}
+.arrow.r::after{right:-2px;border-left-color:var(--ink)}
+.arrow.l::after{left:-2px;border-right-color:var(--ink)}
+.net{font-size:11px;color:var(--mute);text-align:center;border:1px dashed var(--line);border-radius:8px;padding:4px}
+@media(max-width:720px){.dia{grid-template-columns:1fr}.mid{padding:14px 0}}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute)}
+ol.out{padding-left:22px;margin:0}
+footer{color:var(--mute);font-size:13px;margin-top:28px}
+</style>
+</head>
+<body>
+<nav><div>
+<a href="#b1">1 Story</a><a href="#b2">2 Blocks</a><a href="#b3">3 Ours vs theirs</a><a href="#b4">4 Goals</a><a href="#b5">5 Numbers</a><a href="#b6">6 Data</a><a href="#b7">7 Hard cases</a><a href="#b8">8 Decisions</a><a href="#b9">9 Silent areas</a><a href="#b10">10 Out of scope</a><a href="#b11">11 Deliverables</a><a href="#b12">12 Judging</a>
+</div></nav>
+<div class="wrap">
+
+<h1>Two-way sync of customers and contacts</h1>
+<p class="sub">Problem understanding, block by block. No design decisions here. Companion to <code>PRD-system.md</code> and <code>PRD-assignment.md</code>.</p>
+
+<section>
+<span class="num">In one sentence</span>
+<p style="font-size:19px;margin:0">Two systems each hold a copy of the same customers and contacts, people edit both, and we must keep the copies in agreement within 30 seconds without ever losing an edit or its history, even when Salesforce is unreachable for 6 hours.</p>
+</section>
+
+<div class="part">PART A: The system we are asked to build</div>
+
+<section id="b1">
+<span class="num">Block 1</span><h2>The story</h2>
+<p class="sub">The brief's own example. Step 3 is the one that matters most.</p>
+<div class="steps">
+<div class="box sf"><h3>Sales creates a customer</h3><p>In Salesforce. The portal should show it.</p></div>
+<div class="box us"><h3>Finance corrects the city</h3><p>In the portal. Salesforce should show the new city.</p></div>
+<div class="box sf"><h3>Sales changes the phone</h3><p>In Salesforce. The portal shows the new phone <b>and the city from step 2 is still there</b>.</p></div>
+<div class="box"><h3>Client asks "who changed what?"</h3><p>We can say who changed the phone and who changed the city, even after later edits.</p></div>
+</div>
+<p style="margin-top:12px"><b>What this tells us:</b> sync works per field, not per record. A phone edit must not carry an old city along with it and wipe out the correction.</p>
+</section>
+
+<section id="b2">
+<span class="num">Block 2</span><h2>The blocks and who calls whom</h2>
+<p class="sub">Three parties: Salesforce, the portal, and the network between them. HTTPS over the public internet is the only path.</p>
+<div class="dia">
+  <div class="col">
+    <div class="user">Sales user</div><div class="down">uses ↓</div>
+    <div class="box sf"><span class="tag t-sf">THEIRS</span><h3>Salesforce CRM</h3><p>Client's app. Own database. Already exists, stays as it is.</p></div>
+  </div>
+  <div class="mid">
+    <div class="path"><b>(A) Salesforce calls us</b>HTTPS webhook<div class="arrow r"></div><span class="sub">"this record changed, here is the change"</span></div>
+    <div class="net">public internet · HTTPS only</div>
+    <div class="path"><b>(B) We call Salesforce</b>HTTPS record API<div class="arrow l"></div><span class="sub">create or update record · max 100 req/s</span></div>
+  </div>
+  <div class="col">
+    <div class="user">Finance / customer-success user</div><div class="down">uses ↓</div>
+    <div class="box us"><span class="tag t-us">OURS</span><h3>Tequity portal</h3><p><b>Webhook endpoint</b> receives (A).<br><b>Sync worker</b> sends (B).</p></div>
+    <div class="down">↓</div>
+    <div class="box us"><h3>Postgres</h3><p>Our database.</p></div>
+  </div>
+</div>
+<div class="grid g2" style="margin-top:14px">
+<div class="box"><h3>Path A: inbound</h3><p>A webhook is a <b>message</b>. We must accept it, check it, and apply it. It can arrive twice, late, or out of order, and during an outage it may never arrive.</p></div>
+<div class="box"><h3>Path B: outbound</h3><p>An API call is a <b>request we start</b>. Salesforce may accept it, reject it, or be unreachable. Each call, including each retry, counts against the rate cap.</p></div>
+</div>
+<p style="margin-top:12px">Users never cross over. Sales people only touch Salesforce. Portal people only touch the portal.</p>
+</section>
+
+<section id="b3">
+<span class="num">Block 3</span><h2>What exists versus what we build</h2>
+<div class="grid g2">
+<div class="box sf"><span class="tag t-sf">GIVEN, CANNOT CHANGE</span><ul>
+<li>Salesforce and its database</li><li>How Salesforce sends webhooks (duplicates, reordering)</li><li>The record API: create and update</li><li>The 100 requests per second cap</li><li>The portal app that users already work in</li></ul></div>
+<div class="box us"><span class="tag t-us">OURS TO DESIGN</span><ul>
+<li>The webhook endpoint</li><li>The sync worker</li><li>What we store in Postgres: records, history, pending work</li><li>The rules for conflict, duplicates, order, loops, outage</li><li>Whether endpoint and worker are one service or two</li></ul></div>
+</div>
+</section>
+
+<section id="b4">
+<span class="num">Block 4</span><h2>Goals</h2>
+<div class="grid g3">
+<div class="box"><h3>G1 Two-way</h3><p>Create or update on either side appears on the other.</p></div>
+<div class="box"><h3>G2 Fast</h3><p>Within 30 seconds worst case while both are up. Usually sooner.</p></div>
+<div class="box"><h3>G3 No lost change</h3><p>Different fields both survive. Same field gets one current value.</p></div>
+<div class="box"><h3>G4 Kept history</h3><p>Earlier values, who, and when stay on record. Dropping history counts as losing a change.</p></div>
+<div class="box"><h3>G5 Justifiable</h3><p>For any field, we can explain why the current value is current.</p></div>
+<div class="box"><h3>G6 Stable</h3><p>Our own update must not bounce back and forth forever.</p></div>
+<div class="box"><h3>G7 Durable</h3><p>Pending work survives a 6-hour outage and a restart of our process.</p></div>
+</div>
+</section>
+
+<section id="b5">
+<span class="num">Block 5</span><h2>The numbers (hard constraints)</h2>
+<div class="grid g4">
+<div class="box"><div class="big">5M</div><p>records, customers and contacts together</p></div>
+<div class="box"><div class="big">30 s</div><p>worst-case sync while both systems are up</p></div>
+<div class="box"><div class="big">100/s</div><p>cap on calls we make to Salesforce, retries included</p></div>
+<div class="box"><div class="big">6 h</div><p>Salesforce API outage to design for (21,600 s)</p></div>
+</div>
+<div class="grid g2" style="margin-top:12px">
+<div class="box warn"><span class="tag t-warn">NOT GIVEN</span><h3>Peak edit rate</h3><p>We must assume a number in edits per second, state it, and use it in the arithmetic.</p></div>
+<div class="box"><h3>Fine print</h3><ul>
+<li>Incoming webhooks do <b>not</b> count against the cap.</li>
+<li>We choose how far under the cap to run.</li>
+<li>If Salesforce says slow down, we slow down and keep the work.</li>
+<li>30 seconds does not apply to catch-up after an outage. Catch-up is "as fast as the rate limit allows", computed in minutes.</li></ul></div>
+</div>
+</section>
+
+<section id="b6">
+<span class="num">Block 6</span><h2>The data in play</h2>
+<div class="grid g2">
+<div class="box"><h3>Customer</h3><p>name · status · owner</p></div>
+<div class="box"><h3>Contact</h3><p>full name · phone · email · city · owner · the customer it belongs to</p></div>
+</div>
+<p class="sub" style="margin-top:10px">These fields and no others. Note that a contact points at a customer, so one record depends on another.</p>
+<div class="grid g2" style="margin-top:6px">
+<div><h3>Sample webhook (Salesforce → us)</h3>
+<pre>{
+  "eventId": "evt_1001",
+  "recordId": "0031A00000Abc",
+  "objectType": "Contact",
+  "occurredAt": "2026-11-02T11:30:04.000Z",
+  "changedBy": "sales.user@client.example",
+  "changedFields": { "phone": "+919876543210" }
+}</pre>
+<p class="sub" style="margin-top:8px">Has an event id, a time from Salesforce, and an actor. We may add fields if we say why.</p></div>
+<div><h3>Sample portal edit (user → us)</h3>
+<pre>{
+  "recordId": "0031A00000Abc",
+  "objectType": "Contact",
+  "editedBy": "finance.user@client.example",
+  "changedFields": { "city": "Noida" }
+}</pre>
+<p class="sub" style="margin-top:8px"><b>No time field and no event id.</b> The brief tells us to decide where time and actor come from.</p></div>
+</div>
+</section>
+
+<section id="b7">
+<span class="num">Block 7</span><h2>The hard cases</h2>
+<p class="sub">The brief demands a specific rule for each of the first four. Stated here as problems only.</p>
+<div class="grid g2">
+<div class="box bad"><span class="tag t-bad">HC-1</span><h3>Duplicate webhook</h3><p>Salesforce sends the same event twice. The second one must change nothing, including the history.</p></div>
+<div class="box bad"><span class="tag t-bad">HC-2</span><h3>Out-of-order change</h3><p>An older event arrives after a newer one. It must not overwrite the newer value, yet the fact that it happened still belongs in history.</p></div>
+<div class="box bad"><span class="tag t-bad">HC-3</span><h3>Sync loop</h3><p>We update Salesforce. Salesforce tells us about that update by webhook. We must recognise our own change and not send it again.</p></div>
+<div class="box bad"><span class="tag t-bad">HC-4</span><h3>Six-hour outage</h3><p><b>Outbound:</b> portal edits pile up; they must be on disk, survive restarts, and drain under the cap.<br><b>Inbound:</b> webhooks from that window may never arrive, so Salesforce edits can be invisible to us.</p></div>
+</div>
+<div class="box warn" style="margin-top:12px"><span class="tag t-warn">HC-5, runs through all of them</span><h3>Both sides change the same record</h3><p>Same side or opposite sides, at the same time. Different fields: both survive. Same field: one current value, history kept. We must <b>name the field</b> that decides which edit is current, for a webhook and for a portal save.</p></div>
+<h3 style="margin-top:16px">Shape of the outage arithmetic the brief wants ("show the division")</h3>
+<pre>backlog (calls)   = assumed portal edit rate (edits/s) × 21,600 s
+drain rate        = chosen send rate under 100/s − live edits still arriving
+drain time (min)  = backlog ÷ drain rate ÷ 60</pre>
+<p class="sub" style="margin-top:8px">Two inputs are still open: the edit rate and the send rate. New edits keep arriving while we drain, so they eat into the cap.</p>
+</section>
+
+<section id="b8">
+<span class="num">Block 8</span><h2>Decisions the brief hands to us</h2>
+<p class="sub">Not questions for the client. The brief says: pick one and write it down.</p>
+<table>
+<tr><th>#</th><th>We must decide</th></tr>
+<tr><td>D-1</td><td>Endpoint and worker: one service or two, and what crosses the boundary between them</td></tr>
+<tr><td>D-2</td><td>Webhook carries changed fields only or the full record, plus what our rule does in the other case</td></tr>
+<tr><td>D-3</td><td>Where the time and the actor come from on a portal edit</td></tr>
+<tr><td>D-4</td><td>Which field decides the current edit, on a webhook and on a portal save</td></tr>
+<tr><td>D-5</td><td>The assumed peak edit rate, in edits per second</td></tr>
+<tr><td>D-6</td><td>How far under 100 requests per second we run</td></tr>
+<tr><td>D-7</td><td>Any fields we add to the webhook, and why</td></tr>
+</table>
+</section>
+
+<section id="b9">
+<span class="num">Block 9</span><h2>Where the brief is silent</h2>
+<p class="sub">Each needs an answer or a written assumption, plus one sentence on what changes if the answer goes the other way. "We will read that list."</p>
+<div class="grid g2">
+<div class="box"><span class="tag">LISTED BY THE BRIEF</span><ul>
+<li>Edits per second at peak and in a quiet hour?</li>
+<li>Changed fields only, or whole record?</li>
+<li>Can we ask Salesforce what changed during the 6 hours, or is it gone?</li>
+<li>Two portal users edit the same field: what does the other see, what do we send?</li>
+<li>What do we trust for order on a portal edit?</li></ul></div>
+<div class="box warn"><span class="tag t-warn">OURS, FROM READING CLOSELY</span><ul>
+<li>A portal-created record has no Salesforce id yet. What identifies it, and what if it is edited before the create lands?</li>
+<li>A contact arrives before its customer exists on the other side.</li>
+<li>What does <code>changedBy</code> say when the change was our own API call?</li>
+<li>Can two edits share an <code>occurredAt</code>? Is there a per-record version?</li>
+<li>How do we verify a webhook is really from Salesforce?</li>
+<li>Does Salesforce retry failed webhooks, and for how long?</li>
+<li>Salesforce rejects our update: what does the portal user see?</li>
+<li>Are owners and actors the same people in both systems?</li>
+<li>One record per API request, or do batches count as one?</li>
+<li>Are the 5M records already matched on both sides, or is first load in scope?</li>
+<li>Scenario says customer "billing city"; the field list puts city on the contact.</li></ul></div>
+</div>
+<p class="sub">The full numbered list (OQ-1 to OQ-20) is in <code>PRD-system.md</code>.</p>
+</section>
+
+<section id="b10">
+<span class="num">Block 10</span><h2>Out of scope</h2>
+<div class="grid g3">
+<div class="box">Deletes</div><div class="box">Salesforce login screens</div><div class="box">A visual user interface</div><div class="box">A second region</div><div class="box">Load test against real Salesforce</div><div class="box">A service we would ship</div>
+</div>
+</section>
+
+<div class="part">PART B: What the assignment asks of you</div>
+
+<section id="b11">
+<span class="num">Block 11</span><h2>Deliverables and time</h2>
+<div class="grid g3">
+<div class="box us"><span class="tag t-us">REQUIRED</span><h3>1. Design document</h3><p>The main piece. A few pages. A teammate who was not on the call can build from it. Assumptions and questions at the top.</p></div>
+<div class="box us"><span class="tag t-us">REQUIRED</span><h3>2. Full AI chat history</h3><p>Every chat, prompt, and reply. Unedited. Wrong turns left in.</p></div>
+<div class="box us"><span class="tag t-us">REQUIRED</span><h3>3. Git repository</h3><p>Every commit kept, no squashing. Messages say what was decided.</p></div>
+</div>
+<div class="grid g2" style="margin-top:12px">
+<div class="box"><span class="tag">OPTIONAL</span><h3>4. Code</h3><ul>
+<li>Missing code is not a gap.</li><li>TypeScript, Node.js 20+, runs with Node alone.</li><li>Fake Salesforce written by us.</li><li>One command runs the demo; <code>npm install</code> plus that is the limit.</li><li>Checks: duplicate, older after newer, no echo back, pending call survives restart with fake CRM down.</li><li>Must enforce whatever cap it is given.</li><li><b>Must match the document</b> or it comes up on the call.</li></ul></div>
+<div class="box warn"><span class="tag t-warn">TIME</span><h3>About 4 hours, mostly design</h3><p>Due within 24 hours of receiving the assignment or before the interview call, whichever is earlier. Sent on the calendar thread.</p></div>
+</div>
+<h3 style="margin-top:16px">Required outline of the design document</h3>
+<ol class="out">
+<li>Assumptions and the questions to ask before locking the design</li>
+<li>Systems, who calls whom, network boundary, interface on each side</li>
+<li>Subproblems in build order. Name them first; add a component only when a subproblem needs it</li>
+<li>The data we store</li>
+<li>Inbound path: webhook to our database</li>
+<li>Outbound path: portal edit to Salesforce API call</li>
+<li>Rule when both sides change the same record</li>
+<li>Rule for a duplicate webhook and for an older webhook after a newer one</li>
+<li>Rule that stops a loop</li>
+<li>The 6-hour outage: what is on disk, how we drain, the minutes of arithmetic</li>
+<li>Three numbers to watch and the value at which to call someone</li>
+<li>What we are leaving out</li>
+</ol>
+</section>
+
+<section id="b12">
+<span class="num">Block 12</span><h2>How it is judged, and the call</h2>
+<div class="grid g3">
+<div class="box"><h3>1. Decomposition</h3><p>The order of subproblems shows which part is risky and why it comes first.</p></div>
+<div class="box"><h3>2. Design</h3><p>Systems, callers, boundary, and interfaces are explicit. Rules are specific. <b>The numbers close.</b></p></div>
+<div class="box"><h3>3. Prompting and thinking</h3><p>Chats and commits show the path from first question to final design. You can point at a place you pushed back.</p></div>
+</div>
+<div class="box" style="margin-top:12px"><h3>The 10-minute walkthrough, in their order</h3><p>Assumptions and open questions → the diagram (who calls whom) → rules for conflict, order, loops, outage → the arithmetic. They stop you at 10 minutes and ask questions. If there is code, expect a live request: a duplicate, an older event after a newer one, or a restart with the fake CRM down.</p></div>
+</section>
+
+<footer>Understanding only. Next step after this: close the open questions with assumptions, then order the subproblems by risk.</footer>
+</div>
+</body>
+</html>
