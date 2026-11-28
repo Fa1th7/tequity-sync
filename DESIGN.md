@@ -1,6 +1,6 @@
 # Design: two-way sync of customer and contact records
 
-Status: all 12 sections written. Whole-plan review still to do.
+Status: all 12 sections written and reviewed as a whole. Shortening still to do.
 Background and requirement IDs (G, FR, NFR, HC, OQ, D) are in `docs/PRD-system.md`.
 
 ---
@@ -53,7 +53,7 @@ Portal edits made during the outage are not at risk: we record who, when and wha
 
 **A7. That query returns many records per request (assume 200).**
 *Question:* is the cap one record per request, or can one request return or change many?
-*If the other way:* recovery reads become one call per record and have to finish before the drain starts. Catch-up goes from 121 minutes to about 260 (section 10.7).
+*If the other way:* recovery reads become one call per record and have to finish before the drain starts. Catch-up goes from 121 minutes to about 280 (section 10.7).
 
 **A8. We do not assume Salesforce can give us each individual edit from the outage window.**
 *Question:* can Salesforce replay missed events, or return per-field change history?
@@ -73,9 +73,9 @@ Worked in full in section 10.7. In short:
 
 ```
 backlog        = 20 edits/s x 21,600 s              = 432,000 calls
-recovery read  = 2,520 requests / 80 per s          = 32 s
-drain          = 432,640 calls / (80 - 20) per s    = 7,211 s
-total          = 7,243 s / 60                       = 121 minutes
+recovery read  = 2,880 requests / 80 per s          = 36 s
+drain          = 432,720 calls / (80 - 20) per s    = 7,212 s
+total          = 7,248 s / 60                       = 121 minutes
 ```
 
 ### 1.6 Where each open question ended up
@@ -346,7 +346,7 @@ Salesforce sends `POST /webhooks/salesforce` over HTTPS, with the body shown in 
 | Our answer | Meaning | What Salesforce should do |
 |---|---|---|
 | 200 | Applied, or already applied before (duplicate) | Nothing more |
-| 400 | The body is malformed or names a field or object type we do not know | Not retry; it will never succeed |
+| 400 | The body cannot be read, or a required field is missing | Not retry; it will never succeed |
 | 401 | The signature check failed | Not retry |
 | 500 / 503 | We could not save it | Retry later |
 
@@ -359,13 +359,14 @@ Salesforce sends `POST /webhooks/salesforce` over HTTPS, with the body shown in 
 In this order. Nothing is stored before step 3.
 
 1. **Verify the signature.** Fails: answer 401, store nothing.
-2. **Check the shape.** Required fields present, `objectType` is customer or contact, every name in `changedFields` is one of the fields in scope. Fails: answer 400, store nothing.
+2. **Check the shape.** The body can be read and the required fields are present. Fails: answer 400, store nothing. Field names in `changedFields` that are outside our scope are **ignored, not refused**: a Salesforce record has many more fields than the nine we sync, and one webhook can mix them. The in-scope fields are applied. A webhook for an object type we do not sync is answered 200 and not applied.
 3. **Record the event.** Insert `eventId` into `inbound_events`. If it is already there, this is a duplicate: answer 200 and stop (section 8.1).
-4. **Find the record** by `salesforce_id`. If there is none, create it (5.3).
-5. **Apply each changed field** with the rule in 7.2, writing one `changes` row per field and updating `field_values` where the edit wins.
-6. **Answer 200.**
+4. **Is it our own change coming back?** If it carries an `originId` that is ours, follow 9.2 and go to step 7.
+5. **Find the record** by `salesforce_id`. If there is none, create it (5.3).
+6. **Apply each changed field** with the rule in 7.2, writing one `changes` row per field and updating `field_values` where the edit wins.
+7. **Answer 200.**
 
-Steps 3 to 5 are one Postgres transaction. If anything fails or we crash part-way, none of it is saved, we answer 500 or do not answer, and Salesforce's retry starts clean.
+Steps 3 to 6 are one Postgres transaction. If anything fails or we crash part-way, none of it is saved, we answer 500 or do not answer, and Salesforce's retry starts clean.
 
 ### 5.3 A webhook for a record we do not have
 
@@ -449,7 +450,7 @@ Example: an owner Salesforce does not know, or a value that breaks one of its ru
 **Decision: put the old value back, and keep the reason.**
 
 1. The `changes` row gets outcome `rejected`, with **Salesforce's answer stored in full**: status, error code, message, and when. The queue entry is marked `rejected` with the same detail.
-2. If the rejected edit is still the current value of its field, the field goes back to the most recent edit that was `applied`. The two copies agree again.
+2. If the rejected edit is still the current value of its field, the field goes back to the **last agreed value**: the most recent value of that field that came from Salesforce or that Salesforce accepted from us. That is what Salesforce is holding, so the two copies agree again. It does not go back to an earlier portal edit that was merged into the same call and never reached Salesforce.
 3. The portal shows the user that the edit was not accepted and why.
 4. The rejected edit stays in history. It happened, and the client can see who tried what.
 
@@ -506,6 +507,8 @@ On a portal save we do **not** use a time sent by the browser, because user devi
 
 A portal save carries only the fields the user changed, as in the brief's sample. A form that was opened before someone else's edit therefore cannot overwrite fields its user did not touch.
 
+**A portal save is never stamped earlier than the value it replaces.** If our clock runs behind Salesforce's, a save could otherwise receive a time earlier than a Salesforce edit we have already applied, and the user's save would silently lose to the very value they were changing. So the save's time is our database time, or one millisecond after the current value's time, whichever is later.
+
 ### 7.2 The rule
 
 Edits are compared **per field**. Two edits to different fields of the same record are never compared; both are applied.
@@ -518,6 +521,7 @@ When an edit to a field arrives, compare its `occurred_at` with the `occurred_at
 | Earlier | Current value stays | `superseded` |
 | Exactly equal, one from each side | **Salesforce wins** | The Salesforce edit is `applied`, the portal edit `superseded` |
 | Exactly equal, both from Salesforce | The one with the greater `eventId` wins | One `applied`, one `superseded` |
+| Exactly equal, a webhook and a `recovery` entry (10.5) | The webhook wins, because it carries the true author | The webhook is `applied`, the recovery entry `superseded` |
 
 Two portal saves cannot tie: our database gives each save its place in a single order.
 
@@ -675,7 +679,7 @@ So the rule has to recognise our own change when it comes back.
 Edges:
 
 - **Salesforce altered what we sent**, for example reformatted a phone number. We compare the webhook's values with the values we sent. Any field that differs is applied as a Salesforce edit under 7.2, and is not sent back. The fields that match are ignored as above.
-- **We re-sent an update after a lost reply**, so two webhooks come back with one `originId`. Both are recognised and ignored. `salesforce_applied_at` keeps the earlier time.
+- **We re-sent an update after a lost reply**, so two webhooks come back with one `originId`. Both are recognised and ignored. `salesforce_applied_at` keeps the **later** time: the last moment our write landed is what the check in 7.7 needs.
 - **An `originId` we do not recognise** is treated as a normal Salesforce edit and logged.
 
 ### 9.3 The webhook for our own create that arrives before the reply
@@ -775,12 +779,18 @@ A record the read returns that we have never seen was created in Salesforce duri
 Webhooks can go missing without any outage. So the recovery read also runs once an hour, covering everything since the previous run minus one hour of overlap: a two-hour window.
 
 ```
-records in window (at most) = 20 edits/s x 7,200 s   = 144,000
-requests                    = 144,000 / 200 per read = 720 per run
-share of hourly capacity    = 720 / (80 x 3,600)     = 0.25%
+changed by sales users (at most) = 20 edits/s x 7,200 s    = 144,000
+changed by our own calls         = 20 calls/s x 7,200 s    = 144,000
+records in window                = 144,000 + 144,000       = 288,000
+requests                         = 288,000 / 200 per read  = 1,440 per run
+share of hourly capacity         = 1,440 / (80 x 3,600)    = 0.5%
 ```
 
-It usually finds nothing. When it does find something, that is a webhook we lost, and a number worth watching (section 11).
+The read cannot leave out records that our own calls changed, so they are counted. They match what we hold and cost only the request.
+
+While the queue is still catching up after an outage, the hourly run is postponed until the queue is empty. Its window reaches back to `checked_until`, so nothing is skipped.
+
+It usually finds nothing we do not already hold. When it does find something, that is a webhook we lost, and a number worth watching (section 11).
 
 ### 10.7 How long catch-up takes
 
@@ -791,16 +801,18 @@ outage length              = 6 h x 3,600 s                      = 21,600 s
 backlog                    = 20 portal edits/s x 21,600 s       = 432,000 calls
 
 recovery read window       = 21,600 s + 3,600 s overlap         = 25,200 s
-records to read (at most)  = 20 Salesforce edits/s x 25,200 s   = 504,000
-read requests              = 504,000 / 200 per request          = 2,520
-time for the read          = 2,520 / 80 per s                   = 32 s (rounded up)
+changed by sales users     = 20 edits/s x 25,200 s              = 504,000
+changed by our own calls   = 20 calls/s x 3,600 s (overlap hour) =  72,000
+records to read (at most)  = 504,000 + 72,000                   = 576,000
+read requests              = 576,000 / 200 per request          = 2,880
+time for the read          = 2,880 / 80 per s                   = 36 s
 
-edits arriving meanwhile   = 20/s x 32 s                        = 640
-calls to drain             = 432,000 + 640                      = 432,640
+edits arriving meanwhile   = 20/s x 36 s                        = 720
+calls to drain             = 432,000 + 720                      = 432,720
 net drain rate             = 80 sent/s - 20 arriving/s          = 60 calls/s
-drain time                 = 432,640 / 60                       = 7,211 s (rounded up)
+drain time                 = 432,720 / 60                       = 7,212 s
 
-total catch-up             = 32 s + 7,211 s = 7,243 s / 60      = 121 minutes (rounded up)
+total catch-up             = 36 s + 7,212 s = 7,248 s / 60      = 121 minutes (rounded up)
 ```
 
 Both counts are worst cases: every edit in the window is assumed to touch a different record, and no two waiting edits are merged into one call (6.3). Real catch-up is shorter.
@@ -814,7 +826,7 @@ The 30-second target applies again once the queue is empty, about 121 minutes af
 | As assumed | 121 minutes |
 | Peak portal edits 50/s (A1) | 1,080,000 / (80 - 50) = 36,000 s = 600 minutes |
 | Peak portal edits 80/s or more (A1) | Never drains at this send rate |
-| Reads return one record per request (A7) | Reads: 504,000 / 80 = 6,300 s. Drain: (432,000 + 126,000) / 60 = 9,300 s. Total 15,600 s = 260 minutes |
+| Reads return one record per request (A7) | Reads: 576,000 / 80 = 7,200 s. Drain: (432,000 + 144,000) / 60 = 9,600 s. Total 16,800 s = 280 minutes |
 | No "changed since" query at all (A6) | A full comparison of 5,000,000 records, one per request, is 5,000,000 / 80 = 62,500 s, about 17 hours |
 
 ## 11. Three numbers we would watch
