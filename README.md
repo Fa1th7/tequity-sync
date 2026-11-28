@@ -12,7 +12,8 @@ Tequity Round 1 exercise. Design first; code only if time allows.
 6. `DESIGN.md` - the design document, short version: every rule, table and the arithmetic (the main deliverable)
 7. `docs/DESIGN-full.md` - the same design in full, with reasoning, edge cases and worked examples; build from this one
 8. `docs/AGENT-RUN-PLAN.md` - how the system would be built for production by an agent harness: phases, up to five agents in parallel, test-first, a review after every phase
-9. `chats/` - full AI chat history, unedited
+9. **AI chat history, full and unedited:** https://claude.ai/share/f2215a17-3696-4f66-b600-c80d305f8c95
+   The whole task was done in this one chat. It is shared as a link, not stored as a file in this repo; see `chats/README.md`.
 
 ## How the work is done
 
