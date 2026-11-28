@@ -1,6 +1,6 @@
 # Design: two-way sync of customer and contact records
 
-Status: in progress. Sections 1 and 4 to 10 are closed. The rest is filled chunk by chunk.
+Status: all 12 sections written. Whole-plan review still to do.
 Background and requirement IDs (G, FR, NFR, HC, OQ, D) are in `docs/PRD-system.md`.
 
 ---
@@ -78,25 +78,40 @@ drain          = 432,640 calls / (80 - 20) per s    = 7,211 s
 total          = 7,243 s / 60                       = 121 minutes
 ```
 
-### 1.6 Questions still open
+### 1.6 Where each open question ended up
 
-Assigned to the section that must close them. Full wording in `docs/PRD-system.md`.
+Full wording of each question is in `docs/PRD-system.md`.
 
-| Question | Closed in |
-|---|---|
-| OQ-4 Two portal users edit the same field | 7 |
-| OQ-5 What we trust for order on a portal edit | 7 |
-| OQ-6 Identity of a portal-created record before Salesforce accepts it | 4 |
-| OQ-7 Contact arrives before its customer | 4 |
-| OQ-8 What our own write looks like when it comes back | 9 |
-| OQ-9 Can two edits share a timestamp; is there a per-record version | 7 |
-| OQ-10 How we verify a webhook is from Salesforce | 5 |
-| OQ-11 Does Salesforce retry failed webhooks | 5 |
-| OQ-12 What the portal user sees when Salesforce rejects an update | 6 |
-| OQ-13 Are owners and actors the same people on both sides | 4 |
-| OQ-16 Are the 5 million records already matched on both sides | 12 |
-| OQ-17 Same customer created independently on both sides | 12 |
-| OQ-20 How long history is kept | 4 |
+| Question | Outcome | Where |
+|---|---|---|
+| OQ-1 Edit rate at peak and in a quiet hour | Assumed: 20/s and 1/s | A1, A2 |
+| OQ-2 Changed fields or whole record | Assumed: changed fields | A5 |
+| OQ-3 Can we ask what changed during the outage | Assumed: yes, current values only | A6, A8 |
+| OQ-4 Two portal users edit the same field | Decided: both accepted, later save is current | 7.3 |
+| OQ-5 What we trust for order on a portal edit | Decided: our database's time at save | 7.1 |
+| OQ-6 Identity of a portal-created record | Decided: our own id is the key | 4.1 |
+| OQ-7 Contact arrives before its customer | Decided: kept with a pending link | 4.6 |
+| OQ-8 What our own write looks like when it comes back | Assumed: it carries our `originId` | A16, 9.2 |
+| OQ-9 Shared timestamps; per-record version | Tie rule decided; version number still a question for the client | 7.2, 7.6 |
+| OQ-10 How we know a webhook is genuine | Assumed: signature | A11 |
+| OQ-11 Does Salesforce retry webhooks | Assumed: yes | A12 |
+| OQ-12 Salesforce rejects an update | Decided: put the old value back, keep the reason | 6.6 |
+| OQ-13 Same people on both sides | Decided: match by email, fall back to the email | 4.9 |
+| OQ-14 One webhook, several fields | Handled: one history row per field | 4.3, 8.2 |
+| OQ-15 One record per request, or batches | Assumed: reads are paged; writes counted one per record, the worst case | A7, 10.7 |
+| OQ-16 Are the 5 million records already matched | Left out; assumed yes | 12 |
+| OQ-17 Same customer created on both sides | Left out | 12 |
+| OQ-18 What "customer" is in Salesforce | Assumed: one object type, named consistently in the webhook | here |
+| OQ-19 "Billing city" on a customer | We follow the field list: city is on the contact | here |
+| OQ-20 How long history is kept | Keep all for now; policy left out | 4.8, 12 |
+
+**Still for the client, in order of how much they would change the design:**
+
+1. Can Salesforce carry an `originId` back in the webhook (A16)? Without it, authors and history are less exact (9.4).
+2. Can we ask what changed since a time, and in pages (A6, A7)? Without it, recovery after an outage is about 17 hours, not about 2.
+3. Can Salesforce recognise a repeated create by our id (A14)? Without it, a lost reply can duplicate a record.
+4. Can Salesforce replay missed events or give per-field history (A8)? Without it, who-changed-what for an outage window is partial.
+5. What is the real peak edit rate (A1)? Above about 50 per second the catch-up time grows from hours towards never.
 
 ### 1.7 Assumptions added in later sections
 
@@ -113,11 +128,86 @@ Assigned to the section that must close them. Full wording in `docs/PRD-system.m
 
 ---
 
-## 2. Systems, who calls whom, boundary, interfaces
-*To do.*
+## 2. The systems, who calls whom, the boundary, and the interfaces
 
-## 3. Subproblems in build order
-*To do. Working order: data and the current-value rule first, because every other rule depends on them; then inbound, outbound, loop, outage, creates.*
+### 2.1 The picture
+
+```
+ Sales user                                        Finance / customer-success user
+     |                                                          |
+     v                                                          v
++------------------+                               +-----------------------------+
+|  Salesforce CRM  |                               |   Tequity portal  (ours)    |
+|  (the client's)  |      public internet          |                             |
+|                  |        HTTPS only             |   webhook endpoint          |
+|                  | ---(A) webhook -------------> |   + portal save handler     |
+|                  |                               |              |              |
+|  own database    |                               |              v              |
+|                  |                               |          Postgres           |
+|                  |                               |              ^              |
+|                  | <--(B) record API ----------- |   sync worker               |
++------------------+                               +-----------------------------+
+```
+
+### 2.2 Who calls whom
+
+| Path | Caller | Called | When | Counts against the 100/s cap |
+|---|---|---|---|---|
+| A | Salesforce | Our webhook endpoint | A record changed in Salesforce | No |
+| B | Our sync worker | Salesforce record API | A record changed in the portal; also recovery reads and repair calls | Yes, retries included |
+
+A sales user talks only to Salesforce. A portal user talks only to the portal.
+
+### 2.3 The network boundary
+
+Salesforce and the portal each keep their own database and share nothing. HTTPS over the public internet is the only path between them. Across that boundary we assume, in both directions, that a message can be lost, repeated, delayed, or arrive out of order, and that the other side can be unreachable. Every rule in sections 5 to 10 exists because of one of these.
+
+### 2.4 Interface A: the webhook (Salesforce to us)
+
+`POST /webhooks/salesforce`. Fields from the brief: `eventId`, `recordId`, `objectType`, `occurredAt`, `changedBy`, `changedFields` (changed fields only, A5).
+
+Fields we add, and why:
+
+| Added | Why |
+|---|---|
+| A signature (A11) | The endpoint is on the public internet; we must know the sender is Salesforce |
+| `originId` (A16) | Returned when the change was caused by our own call, so we can recognise it and not treat it as a sales user's edit (section 9) |
+
+Our answers: 200, 400, 401, 500/503 (5.1).
+
+### 2.5 Interface B: the record API (us to Salesforce)
+
+| Operation | We send | Salesforce returns | In the brief? |
+|---|---|---|---|
+| Create | Fields, our record id (A14), `originId` | The new Salesforce id | Yes; the two ids are our additions |
+| Update | Salesforce id, changed fields only, `originId` | Accepted or not | Yes; `originId` is our addition |
+| Changed since | A time, a page position | Up to 200 records with current values, last modifier, last-changed time (A6, A7) | No; assumption |
+
+Four possible outcomes for any call: accepted, rejected, slow down, no usable answer (6.5).
+
+### 2.6 The interface inside our side
+
+Two processes, one database (6.9). The webhook endpoint and portal save handler answer requests; the sync worker makes calls. They never call each other. What crosses between them is rows in Postgres: the save handler writes `outbound_queue` entries, the worker reads them.
+
+The portal save itself takes the record's id, the object type, and the changed fields. The time and the actor are set by the server (7.1).
+
+## 3. The subproblems, in the order we would build them
+
+The order is by risk: the part that everything else depends on, and where a mistake silently loses data, comes first. A component appears only where a subproblem needs it.
+
+| # | Subproblem | Why at this point | Components it brings in | Section |
+|---|---|---|---|---|
+| 1 | **Which edit is current, per field, with history kept** | The riskiest. Every other rule calls this one. A mistake here loses a change without any error, and it has to work across two clocks. | `records`, `field_values`, `changes` | 4, 7 |
+| 2 | **Taking a webhook safely:** genuine, once only, in any order | Builds directly on 1. Once 1 is right, order stops mattering and only duplicates need their own rule. | Webhook endpoint, `inbound_events` | 5, 8 |
+| 3 | **Sending safely:** nothing lost on restart, never over the cap, each answer handled | Nothing may leave for Salesforce before this exists. | `outbound_queue`, sync worker, limiter | 6 |
+| 4 | **Recognising our own change when it comes back** | Needs both paths to exist. Without it, authors are overwritten and creates can duplicate. | `originId` | 9 |
+| 5 | **Recovering from an outage, and from our stale writes** | Needs everything above, and rests on the most assumptions the brief does not give us. | Recovery read, `checked_until`, repair call | 10, 7.7 |
+| 6 | **Matching people across the two systems** | Improves what users see; no other rule depends on it. | `people` | 4.9 |
+| 7 | **Watching it run** | Last, because it measures the things built above. | Three numbers | 11 |
+
+Creates and record identity are not a separate step; they thread through 1 (our own id, 4.1), 3 (the lost reply, 6.7) and 4 (the early webhook, 9.3).
+
+What did **not** turn out to be the risky part: duplicate detection and rate limiting. Both have standard, well-understood answers (a unique key; a queue with a limiter on the way out). The effort went into subproblems 1 and 5.
 
 ## 4. The data we store
 
@@ -727,10 +817,33 @@ The 30-second target applies again once the queue is empty, about 121 minutes af
 | Reads return one record per request (A7) | Reads: 504,000 / 80 = 6,300 s. Drain: (432,000 + 126,000) / 60 = 9,300 s. Total 15,600 s = 260 minutes |
 | No "changed since" query at all (A6) | A full comparison of 5,000,000 records, one per request, is 5,000,000 / 80 = 62,500 s, about 17 hours |
 
-## 11. Three numbers to watch
-*To do. Candidates so far: sync delay per edit (7.5); difference between the two clocks (7.6); age of the oldest entry in the queue (6.3); rejections by reason (6.6); changes found by the hourly read that no webhook delivered (10.6); repair calls per hour (7.7).*
+## 11. Three numbers we would watch
 
-## 12. What we are leaving out
-*To do. Collected so far:*
+One for each direction, and one for the assumption the conflict rule rests on.
 
-- **Data retention policy.** We keep all history for now. How long the client needs it, and what happens to older history, is a decision for a later scope (see 4.8).
+| # | Number | Normal | Call someone when | What it means |
+|---|---|---|---|---|
+| 1 | **Age of the oldest undelivered entry in `outbound_queue`** | 1 to 2 seconds | Above **30 seconds for 5 minutes** while test calls show Salesforce is reachable | We are breaking the 30-second promise with no outage to explain it: the worker is stuck, the limiter is set wrong, or edits are arriving faster than assumed (A1). |
+| 2 | **Changes found by the hourly read that no webhook delivered** | 0 | More than **100 in one run**, outside an outage | Salesforce is losing webhooks or we are refusing them. The 30-second promise is being missed inbound without any error on our side. |
+| 3 | **Difference between Salesforce's clock and ours** (7.5, 7.6) | Under 1 second | Above **2 seconds for 10 minutes** | The rule "later time wins" is comparing clocks that disagree. Same-field edits from both sides within that gap can resolve the wrong way. |
+
+Number 1 is also the progress bar during catch-up after an outage: it should fall steadily and reach normal about 121 minutes after Salesforce returns (10.7).
+
+Recorded and reviewed, but nobody is called: rejections by reason (6.6), "slow down" answers per minute (6.5), repair calls per hour (7.7).
+
+## 12. What we are leaving out of this weekend's work
+
+**Excluded by the brief:** deletes; Salesforce login screens; a visual user interface; a second region; a load test against real Salesforce.
+
+**Left out by us:**
+
+| Left out | What we assume in the meantime |
+|---|---|
+| **Data retention policy** | We keep all history. How long the client needs it, and what happens to older history, is a decision for a later scope (4.8). |
+| **First load of the 5 million existing records** (OQ-16) | They are already in both systems and already matched, with `salesforce_id` filled in. If not, a one-off matching and load job is needed before sync is switched on. |
+| **The same customer created separately on both sides** (OQ-17) | Treated as two records. Finding and merging duplicates is not attempted. |
+| **Backfilling Salesforce-side history after an outage** (A8) | Designed as a slot at lowest priority; not specified further until we know whether Salesforce can supply it. |
+| **More than one sync worker** | One worker with one limiter is enough at 80 calls per second. Several workers would need a shared limiter. |
+| **How we sign in to the Salesforce API** | A working credential is assumed. |
+| **How the portal shows "waiting for Salesforce" and "not accepted"** | The states exist in the data (6.6, 10.3); the screens are not designed. |
+| **A program** | No code has been written. The design is the deliverable. |
