@@ -1,6 +1,6 @@
 # Design: two-way sync of customer and contact records
 
-Status: in progress. Sections 1, 4, 5, 7 and 8 are closed. The rest is filled chunk by chunk.
+Status: in progress. Sections 1 and 4 to 8 are closed. The rest is filled chunk by chunk.
 Background and requirement IDs (G, FR, NFR, HC, OQ, D) are in `docs/PRD-system.md`.
 
 ---
@@ -109,6 +109,8 @@ Assigned to the section that must close them. Full wording in `docs/PRD-system.m
 | A11 | Each webhook carries a signature made with a shared secret | 5.1 |
 | A12 | Salesforce retries a webhook that did not get a 200 | 5.1 |
 | A13 | A re-sent event keeps its `eventId` | 8.1 |
+| A14 | Salesforce accepts our record id on a create and recognises a repeat | 6.7 |
+| A15 | A "slow down" answer says how long to wait | 6.5 |
 
 ---
 
@@ -167,7 +169,7 @@ One row per field edit, from either side. Rows are never updated except to recor
 | `occurred_at` | Time of the edit according to its source |
 | `received_at` | Time we stored it, from our database clock |
 | `salesforce_event_id` | The webhook's `eventId`, when the edit came from one |
-| `outcome` | `applied` if it became the current value; `superseded` if a newer edit to that field was already in place |
+| `outcome` | `applied` if it became the current value; `superseded` if a newer edit to that field was already in place; `rejected` if Salesforce refused it (6.6), with Salesforce's answer stored alongside |
 | `confirmed_at`, `salesforce_applied_at` | Portal edits only. When Salesforce accepted the call, on our clock and on Salesforce's. See 7.5. |
 
 An edit that loses a conflict or arrives late is still written here, with outcome `superseded`. That is what makes "one current value and a kept history" true at the same time: losing is recorded, not dropped.
@@ -299,8 +301,106 @@ Decision: apply, then answer. We do not accept a webhook, answer 200, and apply 
 - **It makes no calls to Salesforce.** Applying a webhook needs nothing fetched, so the whole 100 requests/s cap stays available for outbound.
 - **It queues nothing for Salesforce.** A change that came from Salesforce is not sent back to it (section 9).
 
-## 6. Outbound path
-*To do. Agreed so far: every portal edit goes through a durable queue, written in the same transaction as the edit, never called directly. The limiter sits on the worker that drains the queue. Each portal edit gets a change id we generate.*
+## 6. Outbound path: from a portal edit to a Salesforce API call
+
+### 6.1 The interface
+
+We call Salesforce's record API over HTTPS. Two operations:
+
+- **create**: we send the fields; Salesforce answers with the new record's Salesforce id.
+- **update**: we send the Salesforce id and only the fields that changed.
+
+Salesforce can answer in four ways, and each has its own handling (6.5): accepted, rejected, slow down, or no usable answer (unreachable, timeout, server error).
+
+### 6.2 The portal save
+
+One Postgres transaction (4.7): the `changes` rows, the `field_values` update, and one `outbound_queue` row. The user gets "saved" as soon as it commits and sees the new value at once. Nothing calls Salesforce during the save.
+
+We never call Salesforce directly from the save and queue only on failure. A crash between the save and the call would lose the edit, and the brief requires pending calls to survive a restart.
+
+### 6.3 The worker
+
+One worker process drains the queue. In a loop:
+
+1. Pick the oldest `pending` entries that are due, skipping any record that has an earlier entry not yet finished. Entries for one record go out in order; different records go out side by side.
+2. **Check the edit is still current** (7.4). If a later edit has replaced it, mark the entry `done` without calling.
+3. Gather every pending, still-current field for that record into **one call**. Several waiting edits to one record cost one request.
+4. Take a slot from the limiter (6.4).
+5. Mark the entry `sending`, make the call, handle the answer (6.5).
+
+The worker looks for new entries every second, which adds at most one second to the sync delay.
+
+**After a restart:** everything is in the table. Entries left in `sending` have an unknown result and are set back to `pending`. Re-sending an update is harmless: it sets the same value again. Re-sending a create is covered in 6.7.
+
+### 6.4 The limiter
+
+- One limiter, in the worker, set to **80 calls per second**. Every call of every kind passes through it: first tries, retries, test calls, and the recovery reads of section 10.
+- Because retries pass through the same limiter, a storm of failures cannot push us over the cap.
+- 80 leaves 20% under Salesforce's 100. Our count and Salesforce's will not line up to the second, and a "slow down" answer means we have already misjudged.
+- After a restart the limiter starts empty, not full, so a restart cannot cause a burst.
+- The queue does not prevent rate limiting by itself; the limiter on the way out of it does.
+
+### 6.5 What we do with each answer
+
+| Salesforce answers | What we do | Retried? |
+|---|---|---|
+| **Accepted** | Mark `done`. Set `confirmed_at`. On a create, store the returned `salesforce_id`. | n/a |
+| **Slow down** | Keep the entry. Pause all sending for the time Salesforce states, then resume. | Yes |
+| **No usable answer** | Keep the entry. Wait before the next try, doubling each time: 1 s, 2 s, 4 s, up to 60 s. | Yes |
+| **Rejected** | Do not retry; it will not succeed. Handle as in 6.6. | No |
+
+*Assumption (A15):* a "slow down" answer says how long to wait. *If the other way:* we halve our rate on each such answer and raise it back gradually after a quiet minute.
+
+**Salesforce-is-down mode.** After 10 calls in a row get no usable answer, the worker stops normal sending and makes one test call every 10 seconds. When a test call succeeds, normal sending resumes. Failed tries count against the cap, so there is no point in spending them: over a 6-hour outage this is 2,160 test calls, against 1,728,000 if we kept trying at full rate.
+
+### 6.6 Salesforce rejects an edit
+
+Example: an owner Salesforce does not know, or a value that breaks one of its rules.
+
+**Decision: put the old value back, and keep the reason.**
+
+1. The `changes` row gets outcome `rejected`, with **Salesforce's answer stored in full**: status, error code, message, and when. The queue entry is marked `rejected` with the same detail.
+2. If the rejected edit is still the current value of its field, the field goes back to the most recent edit that was `applied`. The two copies agree again.
+3. The portal shows the user that the edit was not accepted and why.
+4. The rejected edit stays in history. It happened, and the client can see who tried what.
+
+Why keep the reason: it is what lets us tell a user mistake from a fault on our side, and fix the cause. Rejections counted by reason are also a number worth watching (section 11).
+
+Why put the value back and not keep it flagged: the promise of this system is that the two copies agree. A portal value Salesforce has refused would stay different indefinitely.
+
+Two edges:
+
+- **A call that carried several fields** is rejected as a whole. All of its fields are put back.
+- **A rejected create** cannot be put back, because there is no earlier state and deletes are out of scope. The record stays in the portal, clearly marked as not in Salesforce, with the reason. Edits queued behind it wait. When the user corrects and saves it, a new create is queued.
+
+(Closes OQ-12.)
+
+### 6.7 A create whose answer is lost
+
+We send a create, Salesforce makes the record, and the reply never reaches us. A plain retry would make a second record in Salesforce.
+
+*Assumption (A14):* we can send our own record `id` with a create, and Salesforce treats a repeat with the same id as the same record. Real Salesforce offers this, but it needs a field on their side, and the brief says Salesforce stays as it is, so this must be confirmed with the client.
+
+*If the other way:* before retrying a create with an unknown result, we would have to search Salesforce for the record by its contents (for a contact, email and name). That costs an extra call and can still miss, so duplicates would remain possible. We would raise this as something the client needs to enable.
+
+### 6.8 Does this meet 30 seconds?
+
+While both systems are up, the queue is filled at up to 20 entries per second (A1) and emptied at up to 80. It does not build up.
+
+```
+delay = wait for the worker to look (up to 1 s) + limiter wait (none, 20 < 80) + the call itself
+```
+
+That is one to two seconds in the normal case. `confirmed_at - occurred_at` (7.5) measures it for every edit.
+
+### 6.9 One service or two
+
+**Two processes, one database.**
+
+- The **webhook endpoint** (with the portal's save handler) answers requests.
+- The **sync worker** drains the queue.
+
+They never call each other. The only thing that crosses between them is rows in Postgres: the save handler writes `outbound_queue` rows and the worker reads them. Either can restart or fall over without the other noticing, and the worker being stuck on a slow Salesforce does not slow down incoming webhooks.
 
 ## 7. Rule when both sides change the same record
 
@@ -432,7 +532,7 @@ A duplicate of an older event is caught by 8.1 before 8.2 is reached. No special
 *To do. Numbers in 1.5, priority in 1.4.*
 
 ## 11. Three numbers to watch
-*To do. Candidates so far: sync delay per edit (7.5); difference between the two clocks (7.6).*
+*To do. Candidates so far: sync delay per edit (7.5); difference between the two clocks (7.6); age of the oldest entry in the queue (6.3); rejections by reason (6.6).*
 
 ## 12. What we are leaving out
 *To do. Collected so far:*
